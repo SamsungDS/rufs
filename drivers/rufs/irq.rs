@@ -2,11 +2,11 @@
 
 #![allow(dead_code)]
 
-use crate::queue::*;
 use crate::host::{UfsHostControl, UfsRecovery};
+use crate::queue::*;
 use crate::reg::*;
 use crate::task_management::TaskManagement;
-use crate::transport::McqInterruptQueue;
+use crate::transport::{McqInterruptQueue, UfsTransferConfig};
 use crate::uic::*;
 use kernel::irq::{self, Flags, IrqRequest, IrqReturn, ThreadedIrqReturn};
 use kernel::sync::atomic::{Acquire, Atomic, Relaxed, Release};
@@ -27,16 +27,49 @@ struct UfsUicHandler {
     pending_interrupts: Atomic<u32>,
 }
 
-#[pin_data]
-struct UfsQueueHandler {
+struct UfsSdbQueueHandler {
     reg: Arc<UfsReg>,
     queue: Arc<UfsQueue>,
     control: Arc<UfsHostControl>,
     recovery: Arc<UfsRecovery>,
+    pending_interrupts: Atomic<u32>,
+}
+
+struct UfsMcqGlobalHandler {
+    reg: Arc<UfsReg>,
+    queue: Arc<UfsQueue>,
+    control: Arc<UfsHostControl>,
+    recovery: Arc<UfsRecovery>,
+    pending_interrupts: Atomic<u32>,
+    per_queue_irqs_active: Atomic<bool>,
+}
+
+enum UfsQueueHandlerKind {
+    Sdb(UfsSdbQueueHandler),
+    Mcq(UfsMcqGlobalHandler),
+}
+
+#[pin_data]
+struct UfsQueueHandler {
+    kind: UfsQueueHandlerKind,
+}
+
+#[pin_data]
+struct UfsTmHandler {
+    reg: Arc<UfsReg>,
     task_management: Arc<TaskManagement>,
     policy: UfsInterruptPolicy,
     pending_interrupts: Atomic<u32>,
-    per_queue_irqs_active: Atomic<bool>,
+}
+
+#[pin_data]
+struct UfsErrorHandler {
+    reg: Arc<UfsReg>,
+    queue: Arc<UfsQueue>,
+    control: Arc<UfsHostControl>,
+    recovery: Arc<UfsRecovery>,
+    policy: UfsInterruptPolicy,
+    pending_interrupts: Atomic<u32>,
 }
 
 #[pin_data]
@@ -126,43 +159,139 @@ impl irq::ThreadedHandler for UfsUicHandler {
 
 impl irq::ThreadedHandler for UfsQueueHandler {
     fn handle(&self) -> ThreadedIrqReturn {
-        let interrupt_status = self.reg.read_transfer_interrupts();
+        match &self.kind {
+            UfsQueueHandlerKind::Sdb(handler) => handler.handle(),
+            UfsQueueHandlerKind::Mcq(handler) => handler.handle(),
+        }
+    }
+
+    fn handle_threaded(&self) -> IrqReturn {
+        match &self.kind {
+            UfsQueueHandlerKind::Sdb(handler) => handler.handle_threaded(),
+            UfsQueueHandlerKind::Mcq(handler) => handler.handle_threaded(),
+        }
+    }
+}
+
+impl UfsQueueHandler {
+    fn activate_per_queue_irqs(&self) -> Result<()> {
+        let UfsQueueHandlerKind::Mcq(handler) = &self.kind else {
+            return Err(EINVAL);
+        };
+        handler.per_queue_irqs_active.store(true, Release);
+        Ok(())
+    }
+
+    fn deactivate_per_queue_irqs(&self) {
+        if let UfsQueueHandlerKind::Mcq(handler) = &self.kind {
+            handler.per_queue_irqs_active.store(false, Release);
+        }
+    }
+}
+
+impl UfsSdbQueueHandler {
+    fn handle(&self) -> ThreadedIrqReturn {
+        let interrupt_status = self.reg.read_sdb_queue_interrupts();
         if interrupt_status == 0 {
             return ThreadedIrqReturn::None;
         }
 
-        match self.policy {
-            UfsInterruptPolicy::EagerAck => {
-                // SDB completion identity remains available in the doorbell
-                // and outstanding bitmap after global status is cleared.
-                self.reg.confirm_transfer_interrupts(interrupt_status);
-            }
-            UfsInterruptPolicy::ThreadedAck => {
-                // Latch and clear the global MCQ event before any threaded
-                // action runs. A later CQ event can then assert a new IRQ.
-                self.reg.confirm_mcq_cq_events(interrupt_status);
+        // SDB completion identity remains available in the doorbell and
+        // outstanding bitmap after the global status bit is cleared.
+        self.reg.confirm_sdb_queue_interrupts(interrupt_status);
+        record_pending_interrupts(&self.pending_interrupts, interrupt_status);
+        ThreadedIrqReturn::WakeThread
+    }
 
-                // Per-CQ handlers own normal MCQ completion processing after
-                // activation. Keep the global action handled for controllers
-                // that also report CQES for poll queues, but do not wake its
-                // thread unless a deferred transfer or error event needs it.
-                if self.per_queue_irqs_active.load(Acquire)
-                    && !has_deferred_transfer_interrupts(interrupt_status)
-                {
-                    return ThreadedIrqReturn::Handled;
-                }
-            }
+    fn handle_threaded(&self) -> IrqReturn {
+        while self.pending_interrupts.xchg(0, Acquire) != 0 {
+            self.queue.complete(&self.control, &self.recovery);
+        }
+        IrqReturn::Handled
+    }
+}
+
+impl UfsMcqGlobalHandler {
+    fn handle(&self) -> ThreadedIrqReturn {
+        let interrupt_status = self.reg.read_mcq_queue_interrupts();
+        if interrupt_status == 0 {
+            return ThreadedIrqReturn::None;
+        }
+
+        // Clear the global MCQ event before any threaded action runs. A later
+        // CQ event can then assert a new IRQ.
+        self.reg.confirm_mcq_queue_interrupts(interrupt_status);
+        if self.per_queue_irqs_active.load(Acquire)
+            && !has_mcq_deferred_queue_interrupt(interrupt_status)
+        {
+            return ThreadedIrqReturn::Handled;
         }
 
         record_pending_interrupts(&self.pending_interrupts, interrupt_status);
+        ThreadedIrqReturn::WakeThread
+    }
 
-        if is_error_interrupt(interrupt_status) {
-            pr_warn!(
-                "[RUFS] ufs_irq: transfer/error interrupt status=0x{:x}\n",
-                interrupt_status
-            );
+    fn handle_threaded(&self) -> IrqReturn {
+        loop {
+            let interrupt_status = self.pending_interrupts.xchg(0, Acquire);
+            if interrupt_status == 0 {
+                break;
+            }
+            self.reg
+                .confirm_mcq_deferred_queue_interrupts(interrupt_status);
+            if !self.per_queue_irqs_active.load(Acquire) {
+                self.queue.complete(&self.control, &self.recovery);
+            }
+        }
+        IrqReturn::Handled
+    }
+}
+
+impl irq::ThreadedHandler for UfsTmHandler {
+    fn handle(&self) -> ThreadedIrqReturn {
+        let interrupt_status = self.reg.read_tm_interrupts();
+        if interrupt_status == 0 {
+            return ThreadedIrqReturn::None;
         }
 
+        record_pending_interrupts(&self.pending_interrupts, interrupt_status);
+        if matches!(self.policy, UfsInterruptPolicy::EagerAck) {
+            self.reg.confirm_tm_interrupts(interrupt_status);
+        }
+        ThreadedIrqReturn::WakeThread
+    }
+
+    fn handle_threaded(&self) -> IrqReturn {
+        loop {
+            let interrupt_status = self.pending_interrupts.xchg(0, Acquire);
+            if interrupt_status == 0 {
+                break;
+            }
+            if matches!(self.policy, UfsInterruptPolicy::ThreadedAck) {
+                self.reg.confirm_tm_interrupts(interrupt_status);
+            }
+            self.task_management.complete();
+        }
+        IrqReturn::Handled
+    }
+}
+
+impl irq::ThreadedHandler for UfsErrorHandler {
+    fn handle(&self) -> ThreadedIrqReturn {
+        let interrupt_status = self.reg.read_error_interrupts();
+        if interrupt_status == 0 {
+            return ThreadedIrqReturn::None;
+        }
+
+        record_pending_interrupts(&self.pending_interrupts, interrupt_status);
+        if matches!(self.policy, UfsInterruptPolicy::EagerAck) {
+            self.reg.confirm_error_interrupts(interrupt_status);
+        }
+
+        pr_warn!(
+            "[RUFS] ufs_irq: error interrupt status=0x{:x}\n",
+            interrupt_status
+        );
         ThreadedIrqReturn::WakeThread
     }
 
@@ -178,10 +307,8 @@ impl irq::ThreadedHandler for UfsQueueHandler {
             } else {
                 None
             };
-
             if matches!(self.policy, UfsInterruptPolicy::ThreadedAck) {
-                self.reg
-                    .confirm_deferred_transfer_interrupts(interrupt_status);
+                self.reg.confirm_error_interrupts(interrupt_status);
             }
 
             if let Some(errors) = uic_errors {
@@ -198,14 +325,8 @@ impl irq::ThreadedHandler for UfsQueueHandler {
                 }
             }
             if is_transfer_recovery_interrupt(interrupt_status) {
-                self.recovery.require_recovery("transfer error interrupt", 0);
-            }
-            if is_task_management_completion(interrupt_status) {
-                self.task_management.complete();
-            }
-            if !self.per_queue_irqs_active.load(Acquire)
-                && has_queue_completion_or_error(interrupt_status)
-            {
+                self.recovery
+                    .require_recovery("transfer error interrupt", 0);
                 self.queue.complete(&self.control, &self.recovery);
             }
         }
@@ -236,6 +357,10 @@ pub(crate) struct UfsIrq<'a> {
     #[pin]
     queue: Mutex<Option<Arc<irq::ThreadedRegistration<'a, UfsQueueHandler>>>>,
     #[pin]
+    task_management: Mutex<Option<Arc<irq::ThreadedRegistration<'a, UfsTmHandler>>>>,
+    #[pin]
+    error: Mutex<Option<Arc<irq::ThreadedRegistration<'a, UfsErrorHandler>>>>,
+    #[pin]
     mcq_queues: Mutex<KVec<Arc<irq::ThreadedRegistration<'a, UfsMcqQueueHandler>>>>,
 }
 
@@ -245,6 +370,8 @@ impl<'a> UfsIrq<'a> {
             try_pin_init!(Self {
                 uic <- new_mutex!(None),
                 queue <- new_mutex!(None),
+                task_management <- new_mutex!(None),
+                error <- new_mutex!(None),
                 mcq_queues <- new_mutex!(KVec::new()),
             }),
             GFP_KERNEL,
@@ -289,19 +416,27 @@ impl<'a> UfsIrq<'a> {
         queue: Arc<UfsQueue>,
         control: Arc<UfsHostControl>,
         recovery: Arc<UfsRecovery>,
-        task_management: Arc<TaskManagement>,
+        config: UfsTransferConfig,
         policy: UfsInterruptPolicy,
     ) -> Result<()> {
-        let handler = try_pin_init!(UfsQueueHandler {
-            reg,
-            queue,
-            control,
-            recovery,
-            task_management,
-            policy,
-            pending_interrupts: Atomic::new(0),
-            per_queue_irqs_active: Atomic::new(false),
-        });
+        let kind = match config {
+            UfsTransferConfig::Sdb { .. } => UfsQueueHandlerKind::Sdb(UfsSdbQueueHandler {
+                reg,
+                queue,
+                control,
+                recovery,
+                pending_interrupts: Atomic::new(0),
+            }),
+            UfsTransferConfig::Mcq(_) => UfsQueueHandlerKind::Mcq(UfsMcqGlobalHandler {
+                reg,
+                queue,
+                control,
+                recovery,
+                pending_interrupts: Atomic::new(0),
+                per_queue_irqs_active: Atomic::new(false),
+            }),
+        };
+        let handler = try_pin_init!(UfsQueueHandler { kind });
 
         // SAFETY: The registration is stored until shutdown and cannot be
         // forgotten while its handler is registered.
@@ -317,6 +452,70 @@ impl<'a> UfsIrq<'a> {
         let reg = Arc::pin_init(irq, GFP_KERNEL)?;
         self.queue.lock().replace(reg);
 
+        Ok(())
+    }
+
+    pub(crate) fn request_tm_irq(
+        &self,
+        request: IrqRequest<'a>,
+        reg: Arc<UfsReg>,
+        task_management: Arc<TaskManagement>,
+        policy: UfsInterruptPolicy,
+    ) -> Result<()> {
+        let handler = try_pin_init!(UfsTmHandler {
+            reg,
+            task_management,
+            policy,
+            pending_interrupts: Atomic::new(0),
+        });
+
+        // SAFETY: The registration is stored until shutdown and cannot be
+        // forgotten while its handler is registered.
+        let irq = unsafe {
+            irq::ThreadedRegistration::new(
+                request,
+                registration_flags(policy),
+                c_str!("rufs-tm"),
+                handler,
+            )
+        };
+
+        let reg = Arc::pin_init(irq, GFP_KERNEL)?;
+        self.task_management.lock().replace(reg);
+        Ok(())
+    }
+
+    pub(crate) fn request_error_irq(
+        &self,
+        request: IrqRequest<'a>,
+        reg: Arc<UfsReg>,
+        queue: Arc<UfsQueue>,
+        control: Arc<UfsHostControl>,
+        recovery: Arc<UfsRecovery>,
+        policy: UfsInterruptPolicy,
+    ) -> Result<()> {
+        let handler = try_pin_init!(UfsErrorHandler {
+            reg,
+            queue,
+            control,
+            recovery,
+            policy,
+            pending_interrupts: Atomic::new(0),
+        });
+
+        // SAFETY: The registration is stored until shutdown and cannot be
+        // forgotten while its handler is registered.
+        let irq = unsafe {
+            irq::ThreadedRegistration::new(
+                request,
+                registration_flags(policy),
+                c_str!("rufs-error"),
+                handler,
+            )
+        };
+
+        let reg = Arc::pin_init(irq, GFP_KERNEL)?;
+        self.error.lock().replace(reg);
         Ok(())
     }
 
@@ -385,10 +584,7 @@ impl<'a> UfsIrq<'a> {
             }
             *mcq_queues = registrations;
         }
-        queue_irq
-            .handler()
-            .per_queue_irqs_active
-            .store(true, Release);
+        queue_irq.handler().activate_per_queue_irqs()?;
 
         // Close the transition race with completions that became pending
         // before their per-CQ action was visible on the shared IRQ.
@@ -404,10 +600,7 @@ impl<'a> UfsIrq<'a> {
             result
         };
         if let Err(e) = wake_result {
-            queue_irq
-                .handler()
-                .per_queue_irqs_active
-                .store(false, Release);
+            queue_irq.handler().deactivate_per_queue_irqs();
             let registrations = core::mem::take(&mut *self.mcq_queues.lock());
             drop(registrations);
             warn_mcq_irq_fallback("activation", e);
@@ -425,9 +618,13 @@ impl<'a> UfsIrq<'a> {
         // Drop outside the registration locks because `free_irq()` waits for
         // the corresponding primary and threaded handlers to finish.
         let mcq_queues = core::mem::take(&mut *self.mcq_queues.lock());
+        let error = self.error.lock().take();
+        let task_management = self.task_management.lock().take();
         let queue = self.queue.lock().take();
         let uic = self.uic.lock().take();
         drop(mcq_queues);
+        drop(error);
+        drop(task_management);
         drop(queue);
         drop(uic);
     }

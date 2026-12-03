@@ -652,6 +652,8 @@ impl<'a> UfsHost<'a> {
         resources: Arc<HostResources>,
         uic_irq: irq::IrqRequest<'a>,
         queue_irq: irq::IrqRequest<'a>,
+        tm_irq: irq::IrqRequest<'a>,
+        error_irq: irq::IrqRequest<'a>,
     ) -> impl PinInit<Self, Error> + 'a {
         pin_init_scope(move || {
             let reg = UfsReg::new(resources.clone())?;
@@ -754,7 +756,21 @@ impl<'a> UfsHost<'a> {
                     host.queue.clone(),
                     host.control.clone(),
                     host.recovery.clone(),
+                    transfer_config,
+                    interrupt_policy,
+                )?;
+                host.irq.request_tm_irq(
+                    tm_irq,
+                    host.reg.clone(),
                     irq_task_management,
+                    interrupt_policy,
+                )?;
+                host.irq.request_error_irq(
+                    error_irq,
+                    host.reg.clone(),
+                    host.queue.clone(),
+                    host.control.clone(),
+                    host.recovery.clone(),
                     interrupt_policy,
                 )?;
                 // Transfer and backend completion interrupts must not become

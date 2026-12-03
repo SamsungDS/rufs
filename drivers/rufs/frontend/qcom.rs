@@ -702,11 +702,14 @@ impl platform::Driver for UfsQcom {
                 mcq,
                 KBox::new(platform, GFP_KERNEL)? as KBox<dyn UfsVariantOps>,
             )?;
-            // The UIC and transfer handlers are independent shared actions on
-            // the controller's global interrupt.
+            // The UIC, transfer, task-management, and error handlers are
+            // independent shared actions on the controller's global
+            // interrupt.
             let uic_irq = pdev.irq_by_index(0)?;
             let queue_irq = pdev.irq_by_index(0)?;
-            let host = UfsHost::new(resources, uic_irq, queue_irq);
+            let tm_irq = pdev.irq_by_index(0)?;
+            let error_irq = pdev.irq_by_index(0)?;
+            let host = UfsHost::new(resources, uic_irq, queue_irq, tm_irq, error_irq);
 
             Ok(try_pin_init!(UfsQcomData { pdev, host <- host }))
         })

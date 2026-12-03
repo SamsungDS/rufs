@@ -147,14 +147,20 @@ impl pci::Driver for UfsPci {
             // SAFETY: Same lifetime and field-order guarantee as above.
             let queue_irq = unsafe { irq_vectors.request(0)? };
             // SAFETY: Same lifetime and field-order guarantee as above.
+            let tm_irq = unsafe { irq_vectors.request(0)? };
+            // SAFETY: Same lifetime and field-order guarantee as above.
+            let error_irq = unsafe { irq_vectors.request(0)? };
+            // SAFETY: Same lifetime and field-order guarantee as above.
             let mcq_irq = unsafe { irq_vectors.request(0)? };
-            let host = UfsHost::new(resources, uic_irq, queue_irq).pin_chain(move |host| {
-                host.request_mcq_queue_irqs(|| {
-                    // SAFETY: `irq_vectors` remains stored after `host`, so
-                    // this IRQ stays allocated for every per-CQ registration.
-                    Ok(unsafe { mcq_irq.duplicate() })
-                })
-            });
+            let host = UfsHost::new(resources, uic_irq, queue_irq, tm_irq, error_irq).pin_chain(
+                move |host| {
+                    host.request_mcq_queue_irqs(|| {
+                        // SAFETY: `irq_vectors` remains stored after `host`, so
+                        // this IRQ stays allocated for every per-CQ registration.
+                        Ok(unsafe { mcq_irq.duplicate() })
+                    })
+                },
+            );
 
             Ok(try_pin_init!(UfsPciData {
                 pdev,

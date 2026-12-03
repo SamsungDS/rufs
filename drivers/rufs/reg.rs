@@ -1399,22 +1399,44 @@ impl UfsReg {
         }
     }
 
-    pub(crate) fn read_transfer_interrupts(&self) -> u32 {
-        self.read_is()
-            & self.read_ie()
-            & (UTP_REQ_COMPL_MASK | MCQ_CQ_EVENT_STATUS | ERROR_MASK)
+    fn read_enabled_interrupts(&self, mask: u32) -> u32 {
+        self.read_is() & self.read_ie() & mask
     }
 
-    pub(crate) fn confirm_transfer_interrupts(&self, value: u32) {
-        self.write_is(value & (UTP_REQ_COMPL_MASK | MCQ_CQ_EVENT_STATUS | ERROR_MASK));
+    pub(crate) fn read_sdb_queue_interrupts(&self) -> u32 {
+        self.read_enabled_interrupts(UTP_TRANSFER_REQ_COMPL)
     }
 
-    pub(crate) fn confirm_mcq_cq_events(&self, value: u32) {
+    pub(crate) fn confirm_sdb_queue_interrupts(&self, value: u32) {
+        self.write_is(value & UTP_TRANSFER_REQ_COMPL);
+    }
+
+    pub(crate) fn read_mcq_queue_interrupts(&self) -> u32 {
+        self.read_enabled_interrupts(MCQ_CQ_EVENT_STATUS | UTP_TRANSFER_REQ_COMPL)
+    }
+
+    pub(crate) fn confirm_mcq_queue_interrupts(&self, value: u32) {
         self.write_is(value & MCQ_CQ_EVENT_STATUS);
     }
 
-    pub(crate) fn confirm_deferred_transfer_interrupts(&self, value: u32) {
-        self.write_is(value & (UTP_REQ_COMPL_MASK | ERROR_MASK));
+    pub(crate) fn confirm_mcq_deferred_queue_interrupts(&self, value: u32) {
+        self.write_is(value & UTP_TRANSFER_REQ_COMPL);
+    }
+
+    pub(crate) fn read_tm_interrupts(&self) -> u32 {
+        self.read_enabled_interrupts(UTP_TASK_REQ_COMPL)
+    }
+
+    pub(crate) fn confirm_tm_interrupts(&self, value: u32) {
+        self.write_is(value & UTP_TASK_REQ_COMPL);
+    }
+
+    pub(crate) fn read_error_interrupts(&self) -> u32 {
+        self.read_enabled_interrupts(ERROR_MASK)
+    }
+
+    pub(crate) fn confirm_error_interrupts(&self, value: u32) {
+        self.write_is(value & ERROR_MASK);
     }
 
     pub(crate) fn enable_transfer_interrupts(&self) {
@@ -1484,23 +1506,8 @@ pub(crate) fn is_uic_power_mode(interrupt_status: u32) -> bool {
 }
 
 #[inline]
-pub(crate) fn is_error_interrupt(interrupt_status: u32) -> bool {
-    (interrupt_status & ERROR_MASK) != 0
-}
-
-#[inline]
-pub(crate) fn has_deferred_transfer_interrupts(interrupt_status: u32) -> bool {
-    (interrupt_status & (UTP_REQ_COMPL_MASK | ERROR_MASK)) != 0
-}
-
-#[inline]
-pub(crate) fn is_task_management_completion(interrupt_status: u32) -> bool {
-    (interrupt_status & UTP_TASK_REQ_COMPL) != 0
-}
-
-#[inline]
-pub(crate) fn has_queue_completion_or_error(interrupt_status: u32) -> bool {
-    (interrupt_status & (UTP_TRANSFER_REQ_COMPL | MCQ_CQ_EVENT_STATUS | ERROR_MASK)) != 0
+pub(crate) fn has_mcq_deferred_queue_interrupt(interrupt_status: u32) -> bool {
+    (interrupt_status & UTP_TRANSFER_REQ_COMPL) != 0
 }
 
 #[inline]
