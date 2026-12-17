@@ -10,8 +10,8 @@ use crate::transport::{McqInterruptQueue, UfsTransferConfig};
 use crate::uic::*;
 use kernel::irq::{self, Flags, IrqRequest, IrqReturn, ThreadedIrqReturn};
 use kernel::sync::atomic::{Acquire, Atomic, Relaxed, Release};
-use kernel::sync::{Arc, Mutex};
-use kernel::{c_str, new_mutex, prelude::*};
+use kernel::sync::{Arc, Mutex, SpinLockIrq};
+use kernel::{c_str, new_mutex, new_spinlock_irq, prelude::*};
 
 #[derive(Clone, Copy)]
 pub(crate) enum UfsInterruptPolicy {
@@ -68,8 +68,8 @@ struct UfsErrorHandler {
     queue: Arc<UfsQueue>,
     control: Arc<UfsHostControl>,
     recovery: Arc<UfsRecovery>,
-    policy: UfsInterruptPolicy,
-    pending_interrupts: Atomic<u32>,
+    #[pin]
+    pending_events: SpinLockIrq<Option<UfsControllerEvents>>,
 }
 
 #[pin_data]
@@ -103,6 +103,17 @@ fn record_pending_interrupts(pending_interrupts: &Atomic<u32>, interrupt_status:
             Ok(_) => break,
             Err(current) => pending = current,
         }
+    }
+}
+
+fn record_controller_events(
+    pending_events: &SpinLockIrq<Option<UfsControllerEvents>>,
+    events: UfsControllerEvents,
+) {
+    let mut pending = pending_events.lock();
+    match (&mut *pending).as_mut() {
+        Some(current) => current.merge(events),
+        None => *pending = Some(events),
     }
 }
 
@@ -283,35 +294,24 @@ impl irq::ThreadedHandler for UfsErrorHandler {
             return ThreadedIrqReturn::None;
         }
 
-        record_pending_interrupts(&self.pending_interrupts, interrupt_status);
-        if matches!(self.policy, UfsInterruptPolicy::EagerAck) {
-            self.reg.confirm_error_interrupts(interrupt_status);
-        }
+        let events = self.reg.capture_controller_events(interrupt_status);
+        record_controller_events(&self.pending_events, events);
+        self.reg.confirm_error_interrupts(interrupt_status);
 
-        pr_warn!(
-            "[RUFS] ufs_irq: error interrupt status=0x{:x}\n",
-            interrupt_status
-        );
         ThreadedIrqReturn::WakeThread
     }
 
     fn handle_threaded(&self) -> IrqReturn {
         loop {
-            let interrupt_status = self.pending_interrupts.xchg(0, Acquire);
-            if interrupt_status == 0 {
+            let Some(events) = self.pending_events.lock().take() else {
                 break;
-            }
-
-            let uic_errors = if is_uic_error_interrupt(interrupt_status) {
-                Some(self.reg.read_uic_errors())
-            } else {
-                None
             };
-            if matches!(self.policy, UfsInterruptPolicy::ThreadedAck) {
-                self.reg.confirm_error_interrupts(interrupt_status);
-            }
-
-            if let Some(errors) = uic_errors {
+            pr_warn!(
+                "[RUFS] ufs_irq: controller event status=0x{:x} repeated={}\n",
+                events.interrupt_status,
+                events.repeated,
+            );
+            if let Some(errors) = events.uic_errors {
                 pr_warn!(
                     "[RUFS] ufs_irq: UIC error phy=0x{:08x} dl=0x{:08x} nl=0x{:08x} tl=0x{:08x} dme=0x{:08x}\n",
                     errors.phy,
@@ -320,14 +320,24 @@ impl irq::ThreadedHandler for UfsErrorHandler {
                     errors.transport,
                     errors.dme,
                 );
-                if errors.requires_recovery() {
-                    self.recovery.require_uic_recovery(errors);
-                }
             }
-            if is_transfer_recovery_interrupt(interrupt_status) {
-                self.recovery
-                    .require_recovery("transfer error interrupt", 0);
+            if let Some(error) = events.utp_error {
+                pr_warn!(
+                    "[RUFS] ufs_irq: UTP error code=0x{:x} lun=0x{:02x} tag=0x{:02x} iid=0x{:x} ext_iid=0x{:x}\n",
+                    error.error_code,
+                    error.lun,
+                    error.task_tag,
+                    error.iid,
+                    error.ext_iid,
+                );
+            }
+            if events.requires_recovery() {
+                // Preserve any definitive completion that was already made
+                // visible with the controller event before Host recovery
+                // commits the remaining requests to controller restoration.
                 self.queue.complete(&self.control, &self.recovery);
+                self.recovery
+                    .require_controller_recovery(events);
             }
         }
 
@@ -499,8 +509,7 @@ impl<'a> UfsIrq<'a> {
             queue,
             control,
             recovery,
-            policy,
-            pending_interrupts: Atomic::new(0),
+            pending_events <- new_spinlock_irq!(None),
         });
 
         // SAFETY: The registration is stored until shutdown and cannot be

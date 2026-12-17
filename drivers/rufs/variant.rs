@@ -40,6 +40,11 @@ pub(crate) trait UfsVariantOps: Send + Sync {
         Ok(())
     }
 
+    /// Return whether `device_reset()` performs a physical device reset.
+    fn has_device_reset(&self) -> bool {
+        false
+    }
+
     fn hce_enable_notify(&self, _reg: &UfsReg, _phase: NotifyPhase) -> Result<()> {
         Ok(())
     }

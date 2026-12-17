@@ -337,6 +337,10 @@ pub(crate) struct RecoveryTransferLease<'a> {
 
 pub(crate) enum ControllerResetResult {
     Restored(DmaAccessEnded),
+    Unstable {
+        dma_ended: DmaAccessEnded,
+        cause: RecoveryCause,
+    },
     Stopped {
         dma_ended: DmaAccessEnded,
         error: Error,
@@ -3135,7 +3139,7 @@ impl UfsRecovery {
         // return their blk-mq tags. The controller fallback has a one-attempt
         // budget; a new fault observed during reset enters fail-stop instead
         // of repeating the same reset indefinitely.
-        match this.reset_controller() {
+        match this.reset_controller(cause) {
             ControllerResetResult::Restored(dma_ended) => {
                 let outcome = this.control.state.lock().finish_controller_reset();
                 match outcome {
@@ -3144,16 +3148,27 @@ impl UfsRecovery {
                             "rufs: recovery event arrived during controller reset reason={}\n",
                             pending.name(),
                         );
-                        if let Err(error) = queue.end_recovery_requests(
-                            &mut requests,
-                            &dma_ended,
-                            bindings::BLK_STS_IOERR,
-                        ) {
-                            pr_err!(
-                                "rufs: failed to end requests after unstable controller recovery errno={}\n",
-                                error.to_errno(),
-                            );
+                        match this.stop_controller() {
+                            Ok(stopped) => {
+                                if let Err(error) = queue.end_recovery_requests(
+                                    &mut requests,
+                                    &stopped,
+                                    bindings::BLK_STS_IOERR,
+                                ) {
+                                    pr_err!(
+                                        "rufs: failed to end requests after unstable controller recovery errno={}\n",
+                                        error.to_errno(),
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                pr_err!(
+                                    "rufs: unstable recovered controller could not be stopped errno={}\n",
+                                    error.to_errno(),
+                                );
+                            }
                         }
+                        drop(dma_ended);
                         this.control.mark_recovery_failed(pending);
                         dispatch.reopen();
                     }
@@ -3216,6 +3231,24 @@ impl UfsRecovery {
                         dispatch.reopen();
                     }
                 }
+            }
+            ControllerResetResult::Unstable {
+                dma_ended,
+                cause: unstable,
+            } => {
+                pr_err!("rufs: fatal event observed in restored controller generation\n");
+                if let Err(error) = queue.end_recovery_requests(
+                    &mut requests,
+                    &dma_ended,
+                    bindings::BLK_STS_IOERR,
+                ) {
+                    pr_err!(
+                        "rufs: failed to end requests after unstable controller generation errno={}\n",
+                        error.to_errno(),
+                    );
+                }
+                this.control.mark_recovery_failed(unstable);
+                dispatch.reopen();
             }
             ControllerResetResult::Stopped { dma_ended, error } => {
                 pr_err!(

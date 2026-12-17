@@ -35,7 +35,14 @@ register! {
     INTERRUPT_ENABLE(u32) @ 0x24 {
         31:0 value;
     }
+    CONTROLLER_STATUS_EXT(u32) @ 0x2C {
+        7:4 utp_error_ext_iid;
+        3:0 utp_error_iid;
+    }
     CONTROLLER_STATUS(u32) @ 0x30 {
+        31:24 utp_error_lun;
+        23:16 utp_error_task_tag;
+        15:12 utp_error_code;
         10:8 power_mode_change_request_status;
         5:5 device_error_indicator => bool;
         4:4 host_error_indicator => bool;
@@ -221,7 +228,7 @@ const UIC_NL_ERROR_CODE_MASK: u32 = 0x7;
 const UIC_TL_ERROR_CODE_MASK: u32 = 0x7f;
 const UIC_DME_ERROR_CODE_MASK: u32 = 0x1;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UicErrorStatus {
     pub(crate) phy: u32,
     pub(crate) data_link: u32,
@@ -230,7 +237,74 @@ pub(crate) struct UicErrorStatus {
     pub(crate) dme: u32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UtpErrorStatus {
+    pub(crate) error_code: u8,
+    pub(crate) lun: u8,
+    pub(crate) task_tag: u8,
+    pub(crate) iid: u8,
+    pub(crate) ext_iid: u8,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct UfsControllerEvents {
+    pub(crate) interrupt_status: u32,
+    pub(crate) uic_errors: Option<UicErrorStatus>,
+    pub(crate) utp_error: Option<UtpErrorStatus>,
+    pub(crate) repeated: bool,
+}
+
+impl UfsControllerEvents {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.interrupt_status |= other.interrupt_status;
+        self.repeated |= other.repeated;
+
+        if let Some(errors) = other.uic_errors {
+            match self.uic_errors.as_mut() {
+                Some(current) => self.repeated |= current.merge(errors),
+                None => self.uic_errors = Some(errors),
+            }
+        }
+        if let Some(error) = other.utp_error {
+            match self.utp_error {
+                Some(_) => self.repeated = true,
+                None => self.utp_error = Some(error),
+            }
+        }
+    }
+
+    pub(crate) fn requires_recovery(&self) -> bool {
+        is_transfer_recovery_interrupt(self.interrupt_status)
+            || self
+                .uic_errors
+                .is_some_and(|errors| errors.requires_recovery())
+    }
+
+    pub(crate) fn requires_device_reset(&self) -> bool {
+        self.interrupt_status & (DEVICE_FATAL_ERROR | SYSTEM_BUS_FATAL_ERROR) != 0
+    }
+}
+
 impl UicErrorStatus {
+    fn merge(&mut self, other: Self) -> bool {
+        fn preserve_first(current: &mut u32, incoming: u32) -> bool {
+            if incoming == 0 {
+                return false;
+            }
+            if *current == 0 {
+                *current = incoming;
+                return false;
+            }
+            true
+        }
+
+        preserve_first(&mut self.phy, other.phy)
+            | preserve_first(&mut self.data_link, other.data_link)
+            | preserve_first(&mut self.network, other.network)
+            | preserve_first(&mut self.transport, other.transport)
+            | preserve_first(&mut self.dme, other.dme)
+    }
+
     pub(crate) fn requires_recovery(&self) -> bool {
         self.data_link & (UIC_ERROR_FLAG | UIC_DL_PA_INIT_ERROR)
             == UIC_ERROR_FLAG | UIC_DL_PA_INIT_ERROR
@@ -464,6 +538,35 @@ impl UfsReg {
             network: access.read(UIC_ERROR_CODE_NETWORK_LAYER).value().get(),
             transport: access.read(UIC_ERROR_CODE_TRANSPORT_LAYER).value().get(),
             dme: access.read(UIC_ERROR_CODE_DME).value().get(),
+        }
+    }
+
+    pub(crate) fn capture_controller_events(&self, interrupt_status: u32) -> UfsControllerEvents {
+        let access = self.resources.hci_access().unwrap();
+        let uic_errors = is_uic_error_interrupt(interrupt_status).then(|| UicErrorStatus {
+            phy: access.read(UIC_ERROR_CODE_PHY_ADAPTER_LAYER).value().get(),
+            data_link: access.read(UIC_ERROR_CODE_DATA_LINK_LAYER).value().get(),
+            network: access.read(UIC_ERROR_CODE_NETWORK_LAYER).value().get(),
+            transport: access.read(UIC_ERROR_CODE_TRANSPORT_LAYER).value().get(),
+            dme: access.read(UIC_ERROR_CODE_DME).value().get(),
+        });
+        let utp_error = is_utp_error_interrupt(interrupt_status).then(|| {
+            let hcs = access.read(CONTROLLER_STATUS);
+            let hcs_ext = access.read(CONTROLLER_STATUS_EXT);
+            UtpErrorStatus {
+                error_code: hcs.utp_error_code().get() as u8,
+                lun: hcs.utp_error_lun().get() as u8,
+                task_tag: hcs.utp_error_task_tag().get() as u8,
+                iid: hcs_ext.utp_error_iid().get() as u8,
+                ext_iid: hcs_ext.utp_error_ext_iid().get() as u8,
+            }
+        });
+
+        UfsControllerEvents {
+            interrupt_status,
+            uic_errors,
+            utp_error,
+            repeated: false,
         }
     }
 
@@ -1439,6 +1542,17 @@ impl UfsReg {
         self.write_is(value & ERROR_MASK);
     }
 
+    pub(crate) fn take_pending_controller_events(&self) -> Option<UfsControllerEvents> {
+        let interrupt_status = self.read_is() & ERROR_MASK;
+        if interrupt_status == 0 {
+            return None;
+        }
+
+        let events = self.capture_controller_events(interrupt_status);
+        self.confirm_error_interrupts(interrupt_status);
+        Some(events)
+    }
+
     pub(crate) fn enable_transfer_interrupts(&self) {
         self.write_ie(self.read_ie() | UTP_REQ_COMPL_MASK | ERROR_MASK);
     }
@@ -1513,6 +1627,11 @@ pub(crate) fn has_mcq_deferred_queue_interrupt(interrupt_status: u32) -> bool {
 #[inline]
 pub(crate) fn is_uic_error_interrupt(interrupt_status: u32) -> bool {
     (interrupt_status & UIC_ERROR) != 0
+}
+
+#[inline]
+pub(crate) fn is_utp_error_interrupt(interrupt_status: u32) -> bool {
+    (interrupt_status & UTP_ERROR) != 0
 }
 
 #[inline]

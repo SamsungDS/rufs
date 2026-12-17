@@ -567,6 +567,10 @@ impl UfsVariantOps for UfsQcomPlatform {
         Ok(())
     }
 
+    fn has_device_reset(&self) -> bool {
+        self.device_reset.is_present()
+    }
+
     fn hce_enable_notify(&self, reg: &UfsReg, phase: NotifyPhase) -> Result<()> {
         match phase {
             NotifyPhase::Pre => self.power_up(reg),

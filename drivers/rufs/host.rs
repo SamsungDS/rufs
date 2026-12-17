@@ -31,7 +31,8 @@ const SHUTDOWN_DRAIN_INTERVAL_MS: i64 = 1;
 const SHUTDOWN_DRAIN_TIMEOUT_SECS: i64 = 30;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum RecoveryCause {
+enum RecoveryTrigger {
+    None,
     Timeout {
         tag: usize,
     },
@@ -40,54 +41,96 @@ pub(crate) enum RecoveryCause {
         source_queue: Option<u32>,
         context: usize,
     },
-    Uic {
-        errors: UicErrorStatus,
-    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecoveryCause {
+    trigger: RecoveryTrigger,
+    controller_events: Option<UfsControllerEvents>,
 }
 
 impl RecoveryCause {
+    fn timeout(tag: usize) -> Self {
+        Self {
+            trigger: RecoveryTrigger::Timeout { tag },
+            controller_events: None,
+        }
+    }
+
+    fn driver(reason: &'static str, source_queue: Option<u32>, context: usize) -> Self {
+        Self {
+            trigger: RecoveryTrigger::Driver {
+                reason,
+                source_queue,
+                context,
+            },
+            controller_events: None,
+        }
+    }
+
+    fn controller_event(events: UfsControllerEvents) -> Self {
+        Self {
+            trigger: RecoveryTrigger::None,
+            controller_events: Some(events),
+        }
+    }
+
     pub(crate) fn name(&self) -> &'static str {
-        match *self {
-            Self::Timeout { .. } => "request timeout",
-            Self::Driver { reason, .. } => reason,
-            Self::Uic { .. } => "fatal UIC error",
+        if self.controller_events.is_some() {
+            return "controller event";
+        }
+        match self.trigger {
+            RecoveryTrigger::None => "unspecified recovery event",
+            RecoveryTrigger::Timeout { .. } => "request timeout",
+            RecoveryTrigger::Driver { reason, .. } => reason,
         }
     }
 
     pub(crate) fn uic_errors(&self) -> Option<UicErrorStatus> {
-        match *self {
-            Self::Uic { errors } => Some(errors),
-            _ => None,
-        }
+        self.controller_events.and_then(|events| events.uic_errors)
     }
 
     pub(crate) fn is_timeout(&self) -> bool {
-        matches!(self, Self::Timeout { .. })
+        self.controller_events.is_none()
+            && matches!(self.trigger, RecoveryTrigger::Timeout { .. })
+    }
+
+    fn requires_device_reset(&self) -> bool {
+        self.controller_events
+            .is_some_and(|events| events.requires_device_reset())
     }
 
     pub(crate) fn source_queue(&self) -> Option<u32> {
-        match *self {
-            Self::Driver { source_queue, .. } => source_queue,
-            Self::Timeout { .. } | Self::Uic { .. } => None,
+        match self.trigger {
+            RecoveryTrigger::Driver { source_queue, .. } => source_queue,
+            RecoveryTrigger::None | RecoveryTrigger::Timeout { .. } => None,
         }
     }
 
     pub(crate) fn context(&self) -> usize {
-        match *self {
-            Self::Timeout { tag } => tag,
-            Self::Driver { context, .. } => context,
-            Self::Uic { .. } => 0,
+        match self.trigger {
+            RecoveryTrigger::Timeout { tag } => tag,
+            RecoveryTrigger::Driver { context, .. } => context,
+            RecoveryTrigger::None => 0,
         }
     }
 
-    fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Uic { .. }, _) => self,
-            (_, Self::Uic { .. }) => other,
-            (Self::Driver { .. }, _) => self,
-            (_, Self::Driver { .. }) => other,
-            _ => self,
+    fn merge(mut self, other: Self) -> Self {
+        if let Some(events) = other.controller_events {
+            match self.controller_events.as_mut() {
+                Some(current) => current.merge(events),
+                None => self.controller_events = Some(events),
+            }
         }
+
+        self.trigger = match (self.trigger, other.trigger) {
+            (current @ RecoveryTrigger::Driver { .. }, _) => current,
+            (_, driver @ RecoveryTrigger::Driver { .. }) => driver,
+            (current @ RecoveryTrigger::Timeout { .. }, _) => current,
+            (_, timeout @ RecoveryTrigger::Timeout { .. }) => timeout,
+            (RecoveryTrigger::None, RecoveryTrigger::None) => RecoveryTrigger::None,
+        };
+        self
     }
 }
 
@@ -482,22 +525,18 @@ impl UfsRecovery {
         reason: &'static str,
         tag: usize,
     ) {
-        self.request_recovery(RecoveryCause::Driver {
-            reason,
-            source_queue: None,
-            context: tag,
-        });
+        self.request_recovery(RecoveryCause::driver(reason, None, tag));
     }
 
     pub(crate) fn require_timeout_recovery(self: &Arc<Self>, tag: usize) {
-        self.request_recovery(RecoveryCause::Timeout { tag });
+        self.request_recovery(RecoveryCause::timeout(tag));
     }
 
-    pub(crate) fn require_uic_recovery(
+    pub(crate) fn require_controller_recovery(
         self: &Arc<Self>,
-        errors: UicErrorStatus,
+        events: UfsControllerEvents,
     ) {
-        self.request_recovery(RecoveryCause::Uic { errors });
+        self.request_recovery(RecoveryCause::controller_event(events));
     }
 
     pub(crate) fn require_mcq_recovery(
@@ -506,11 +545,11 @@ impl UfsRecovery {
         queue_id: u32,
         context: usize,
     ) {
-        self.request_recovery(RecoveryCause::Driver {
+        self.request_recovery(RecoveryCause::driver(
             reason,
-            source_queue: Some(queue_id),
+            Some(queue_id),
             context,
-        });
+        ));
     }
 
     fn request_recovery(self: &Arc<Self>, cause: RecoveryCause) {
@@ -539,7 +578,7 @@ impl UfsRecovery {
         work.flush();
     }
 
-    fn stop_controller(&self) -> Result<DmaAccessEnded> {
+    pub(crate) fn stop_controller(&self) -> Result<DmaAccessEnded> {
         self.reg.disable_interrupts();
         self.reg.clear_all_interrupts();
         self.reg.disable_run_stop();
@@ -550,7 +589,7 @@ impl UfsRecovery {
         Ok(DmaAccessEnded)
     }
 
-    pub(crate) fn reset_controller(&self) -> ControllerResetResult {
+    pub(crate) fn reset_controller(&self, cause: RecoveryCause) -> ControllerResetResult {
         let dma_ended = match self.stop_controller() {
             Ok(dma_ended) => dma_ended,
             Err(stop_error) => {
@@ -560,6 +599,13 @@ impl UfsRecovery {
                 }
             }
         };
+
+        if cause.requires_device_reset() && !self.resources.variant().has_device_reset() {
+            return ControllerResetResult::Stopped {
+                dma_ended,
+                error: EOPNOTSUPP,
+            };
+        }
 
         let result = (|| {
             let variant = self.resources.variant();
@@ -604,7 +650,33 @@ impl UfsRecovery {
         })();
 
         match result {
-            Ok(dma_ended) => ControllerResetResult::Restored(dma_ended),
+            Ok(dma_ended) => {
+                let Some(events) = self.reg.take_pending_controller_events() else {
+                    return ControllerResetResult::Restored(dma_ended);
+                };
+                if !events.requires_recovery() {
+                    pr_warn!(
+                        "rufs: nonfatal controller event observed during restoration status=0x{:x}\n",
+                        events.interrupt_status,
+                    );
+                    return ControllerResetResult::Restored(dma_ended);
+                }
+                let unstable = cause.merge(RecoveryCause::controller_event(events));
+                pr_err!(
+                    "rufs: controller event remained pending after restoration status=0x{:x}\n",
+                    events.interrupt_status,
+                );
+                match self.stop_controller() {
+                    Ok(stopped) => ControllerResetResult::Unstable {
+                        dma_ended: stopped,
+                        cause: unstable,
+                    },
+                    Err(stop_error) => ControllerResetResult::UnsafeStop {
+                        reset_error: Some(EIO),
+                        stop_error,
+                    },
+                }
+            }
             Err(error) => match self.stop_controller() {
                 Ok(dma_ended) => ControllerResetResult::Stopped { dma_ended, error },
                 Err(stop_error) => ControllerResetResult::UnsafeStop {
