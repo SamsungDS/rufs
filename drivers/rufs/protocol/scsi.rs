@@ -18,9 +18,39 @@ pub(crate) enum UfsScsiCompletion {
     Error,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UfsScsiResponseFault {
+    UnexpectedTransaction,
+    UnexpectedLun,
+    UnexpectedTaskTag,
+    UnexpectedInitiator,
+    UnexpectedCommandSet,
+    InvalidEhsLength,
+    InvalidSenseLength,
+    InvalidDataSegmentLength,
+    InvalidResidual,
+}
+
+impl UfsScsiResponseFault {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::UnexpectedTransaction => "unexpected SCSI response transaction",
+            Self::UnexpectedLun => "SCSI response LUN mismatch",
+            Self::UnexpectedTaskTag => "SCSI response task tag mismatch",
+            Self::UnexpectedInitiator => "SCSI response initiator mismatch",
+            Self::UnexpectedCommandSet => "unexpected SCSI response command set",
+            Self::InvalidEhsLength => "invalid SCSI response EHS length",
+            Self::InvalidSenseLength => "invalid SCSI response sense length",
+            Self::InvalidDataSegmentLength => "invalid SCSI response data segment length",
+            Self::InvalidResidual => "invalid SCSI response residual",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct UfsScsiResult {
     pub(crate) completion: UfsScsiCompletion,
+    pub(crate) fault: Option<UfsScsiResponseFault>,
     pub(crate) ocs: u8,
     pub(crate) transaction: u8,
     pub(crate) response: u8,
@@ -34,6 +64,7 @@ impl UfsScsiResult {
     pub(crate) fn error(ocs: u8) -> Self {
         Self {
             completion: UfsScsiCompletion::Error,
+            fault: None,
             ocs,
             transaction: 0,
             response: 0,

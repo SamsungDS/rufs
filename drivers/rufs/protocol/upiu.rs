@@ -25,6 +25,11 @@ enum UpiuFlag {
     Read = 0x40,
 }
 
+const UPIU_RSP_FLAG_UNDERFLOW: u8 = 0x20;
+const UPIU_RSP_FLAG_OVERFLOW: u8 = 0x40;
+const UPIU_RSP_FLAG_DATA_OUT_MISMATCH: u8 = 0x10;
+const UPIU_RSP_RESIDUAL_FLAGS: u8 = UPIU_RSP_FLAG_UNDERFLOW | UPIU_RSP_FLAG_OVERFLOW;
+
 enum UpiuTransaction {
     NopOut = 0x00,
     Command = 0x01,
@@ -113,6 +118,10 @@ struct UpiuHeader {
 }
 
 impl UpiuHeader {
+    fn initiator_id(&self) -> u8 {
+        (self.status & 0xf0) | (self.cmd_set >> 4)
+    }
+
     pub(crate) fn nop_out(tag: usize) -> Self {
         Self {
             transaction_code: UpiuTransaction::NopOut as u8,
@@ -255,7 +264,10 @@ impl UpiuTmReq {
         Self {
             header: UpiuHeader::task_management(request, request_tag),
             input_param1: u32::from(request.lun()).to_be(),
-            input_param2: u32::from(request.task_tag().value()).to_be(),
+            input_param2: request
+                .task_tag()
+                .map_or(0, |task_tag| u32::from(task_tag.value()))
+                .to_be(),
             ..Default::default()
         }
     }
@@ -647,6 +659,14 @@ impl Default for Upiu {
 }
 
 impl Upiu {
+    pub(crate) fn request_identity(&self) -> (u8, u8, u8) {
+        (
+            self.header.lun,
+            self.header.task_tag,
+            self.header.initiator_id(),
+        )
+    }
+
     pub(crate) fn nop_out(tag: usize) -> Self {
         Self {
             header: UpiuHeader::nop_out(tag),
@@ -746,24 +766,78 @@ impl Upiu {
         self.header.response.into()
     }
 
-    pub(crate) fn scsi_result(&self, ocs: u8) -> UfsScsiResult {
+    pub(crate) fn scsi_result(
+        &self,
+        ocs: u8,
+        cmd: UfsSCSICmd,
+        task_tag: u8,
+    ) -> UfsScsiResult {
         let rsp: UpiuRsp = zerocopy::transmute!(self.body);
-        let sense_data_len = usize::from(u16::from_be(rsp.sendse_data_len)).min(UFS_SENSE_SIZE);
+        let ehs_length = usize::from(self.header.ehs_length);
+        let sense_offset = 20 + 32 * ehs_length;
+        let valid_ehs = ehs_length <= 3 && sense_offset + 2 + UFS_SENSE_SIZE <= self.body.len();
+        let data_segment_len = usize::from(u16::from_be(self.header.data_seg_len));
+        // Bytes beyond Data Segment Length are not part of this response and
+        // may still contain an older command's DMA data.
+        let reported_sense_len = if valid_ehs && data_segment_len >= 2 {
+            usize::from(u16::from_be_bytes([
+                self.body[sense_offset],
+                self.body[sense_offset + 1],
+            ]))
+        } else {
+            0
+        };
+        let sense_data_len = reported_sense_len.min(UFS_SENSE_SIZE);
+        let residual_transfer_count = u32::from_be(rsp.residual_transfer_count);
+        let mut sense_data = [0; UFS_SENSE_SIZE];
+        if valid_ehs && data_segment_len >= 2 {
+            sense_data[..sense_data_len].copy_from_slice(
+                &self.body[sense_offset + 2..sense_offset + 2 + sense_data_len],
+            );
+        }
 
         let mut result = UfsScsiResult {
             completion: UfsScsiCompletion::Error,
+            fault: None,
             ocs,
             transaction: self.header.transaction_code,
             response: self.header.response,
             status: self.header.status,
-            residual_transfer_count: u32::from_be(rsp.residual_transfer_count),
+            residual_transfer_count,
             sense_data_len,
-            sense_data: rsp.sense_data,
+            sense_data,
         };
 
-        match self.transaction() {
-            UpiuTransaction::Response => {}
-            _ => return result,
+        result.fault = if !matches!(self.transaction(), UpiuTransaction::Response) {
+            Some(UfsScsiResponseFault::UnexpectedTransaction)
+        } else if self.header.lun != cmd.lun() {
+            Some(UfsScsiResponseFault::UnexpectedLun)
+        } else if self.header.task_tag != task_tag {
+            Some(UfsScsiResponseFault::UnexpectedTaskTag)
+        } else if self.header.cmd_set & 0xf0 != 0 || self.header.query_func & 0xf0 != 0 {
+            // RUFS currently creates every task on initiator nexus zero.
+            Some(UfsScsiResponseFault::UnexpectedInitiator)
+        } else if self.header.cmd_set & 0x0f != 0 {
+            Some(UfsScsiResponseFault::UnexpectedCommandSet)
+        } else if !valid_ehs {
+            Some(UfsScsiResponseFault::InvalidEhsLength)
+        } else if reported_sense_len > UFS_SENSE_SIZE {
+            Some(UfsScsiResponseFault::InvalidSenseLength)
+        } else if data_segment_len != 0 && data_segment_len != reported_sense_len + 2 {
+            Some(UfsScsiResponseFault::InvalidDataSegmentLength)
+        } else {
+            let residual_flags = self.header.flags & UPIU_RSP_RESIDUAL_FLAGS;
+            let invalid_residual = residual_flags == UPIU_RSP_RESIDUAL_FLAGS
+                || (residual_flags == 0) != (residual_transfer_count == 0)
+                || (self.header.flags & UPIU_RSP_FLAG_UNDERFLOW != 0
+                    && residual_transfer_count > cmd.data_len())
+                || (cmd.data_len() == 0 && residual_flags != 0);
+
+            invalid_residual.then_some(UfsScsiResponseFault::InvalidResidual)
+        };
+
+        if result.fault.is_some() {
+            return result;
         }
 
         result.completion = match self.header.status {
@@ -775,6 +849,16 @@ impl Upiu {
             SAM_STAT_TASK_ABORTED => UfsScsiCompletion::TaskAborted,
             _ => UfsScsiCompletion::Error,
         };
+
+        // The UFS Response field reports overall task failure independently
+        // of SCSI status. A data-out mismatch is likewise a failed transfer,
+        // even if a broken target leaves the status byte at GOOD.
+        if (self.header.response != UpiuResponse::Success as u8
+            && matches!(result.completion, UfsScsiCompletion::Good))
+            || self.header.flags & UPIU_RSP_FLAG_DATA_OUT_MISMATCH != 0
+        {
+            result.completion = UfsScsiCompletion::Error;
+        }
 
         result
     }

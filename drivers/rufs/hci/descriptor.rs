@@ -20,6 +20,7 @@ const ALIGNED_UPIU_SIZE: usize = 512;
 
 enum UtpCmdType {
     UfsStorage = 0x1,
+    Null = 0xf,
 }
 
 enum UtpDataDirection {
@@ -92,6 +93,7 @@ pub(crate) enum UtpOcs {
     InvalidCryptoConfig = 0x9,
     GeneralCryptoError = 0xa,
     InvalidCommandStatus = 0xf,
+    Unknown = 0xff,
 }
 
 impl From<u8> for UtpOcs {
@@ -108,7 +110,8 @@ impl From<u8> for UtpOcs {
             0x8 => Self::DeviceFatalError,
             0x9 => Self::InvalidCryptoConfig,
             0xa => Self::GeneralCryptoError,
-            _ => Self::InvalidCommandStatus,
+            0xf => Self::InvalidCommandStatus,
+            _ => Self::Unknown,
         }
     }
 }
@@ -218,6 +221,14 @@ impl CqEntry {
         self.task_tag
     }
 
+    pub(crate) fn lun(&self) -> u8 {
+        self.lun
+    }
+
+    pub(crate) fn initiator_id(&self) -> u8 {
+        self.iid_ext_iid
+    }
+
     pub(crate) fn submission_queue_id(&self) -> u8 {
         (self.command_desc_base_addr() & CQE_SQ_ID) as u8
     }
@@ -228,6 +239,16 @@ impl CqEntry {
 }
 
 impl Utrd {
+    pub(crate) fn matches_command_descriptor(&self, other: &Self) -> bool {
+        let this = u64::from_le(self.command_desc_base_addr) & CQE_UCD_BASE_ADDR;
+        let other = u64::from_le(other.command_desc_base_addr) & CQE_UCD_BASE_ADDR;
+        this == other
+    }
+
+    pub(crate) fn nullify(&mut self) {
+        self.header.set_cmd_type(UtpCmdType::Null);
+    }
+
     pub(crate) fn set_command_descriptor(mut self, command_desc_base_addr: u64) -> Self {
         self.command_desc_base_addr = command_desc_base_addr.to_le();
         self.rsp_upiu_length = ((ALIGNED_UPIU_SIZE >> 2) as u16).to_le();

@@ -214,6 +214,15 @@ impl UfsDma {
             return Err(EIO);
         }
 
+        let command = io_project!(self.ucdl, [try: tag].cmd_upiu).copy_read();
+        let (lun, task_tag, initiator_id) = command.request_identity();
+        if cqe.lun() != lun
+            || cqe.task_tag() != task_tag
+            || cqe.initiator_id() != initiator_id
+        {
+            return Err(EIO);
+        }
+
         Ok(())
     }
 
@@ -250,7 +259,11 @@ impl UfsDma {
         Ok(UfsCmd::Device(cmd))
     }
 
-    pub(crate) fn fetch_scsi_completion(&self, tag: usize) -> UfsScsiResult {
+    pub(crate) fn fetch_scsi_completion(
+        &self,
+        tag: usize,
+        cmd: UfsSCSICmd,
+    ) -> UfsScsiResult {
         let utrd = match (|| -> Result<_> { Ok(io_project!(self.utrdl, [try: tag]).copy_read()) })()
         {
             Ok(utrd) => utrd,
@@ -266,12 +279,17 @@ impl UfsDma {
         }
 
         match (|| -> Result<_> { Ok(io_project!(self.ucdl, [try: tag].rsp_upiu).copy_read()) })() {
-            Ok(rsp_upiu) => rsp_upiu.scsi_result(ocs),
+            Ok(rsp_upiu) => rsp_upiu.scsi_result(ocs, cmd, tag as u8),
             Err(_) => UfsScsiResult::error(ocs),
         }
     }
 
-    pub(crate) fn fetch_mcq_scsi_completion(&self, tag: usize, cqe: CqEntry) -> UfsScsiResult {
+    pub(crate) fn fetch_mcq_scsi_completion(
+        &self,
+        tag: usize,
+        cqe: CqEntry,
+        cmd: UfsSCSICmd,
+    ) -> UfsScsiResult {
         let ocs = cqe.overall_status();
 
         if !matches!(ocs.into(), UtpOcs::Success) {
@@ -282,7 +300,7 @@ impl UfsDma {
         }
 
         match (|| -> Result<_> { Ok(io_project!(self.ucdl, [try: tag].rsp_upiu).copy_read()) })() {
-            Ok(rsp_upiu) => rsp_upiu.scsi_result(ocs),
+            Ok(rsp_upiu) => rsp_upiu.scsi_result(ocs, cmd, tag as u8),
             Err(_) => UfsScsiResult::error(UtpOcs::InvalidCommandStatus as u8),
         }
     }

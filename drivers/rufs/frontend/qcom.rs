@@ -27,7 +27,7 @@ use crate::host::UfsHost;
 use crate::reg::{
     McqQueueConfigLayout, McqRegisterLayout, McqRegisterRegion, UfsMcqOprInfo, UfsMcqOprSet, UfsReg,
 };
-use crate::resource::{HciMmio, HostResources, McqMmio};
+use crate::resource::{HciMmio, HostResources};
 use crate::uic::{UfsPaLayerAttr, UfsUic};
 use crate::variant::{NotifyPhase, UfsVariantOps};
 
@@ -684,7 +684,7 @@ impl platform::Driver for UfsQcom {
             let hci = HciMmio::from_platform(pdev)?;
             let mcq = if variant.has_mcq_resource() {
                 let request = pdev.io_request_by_name(c"mcq").ok_or(ENODEV)?;
-                Some(McqMmio::from_platform(request.iomap()?.into_devres()?))
+                Some(request.iomap()?.into_devres()?)
             } else {
                 None
             };
