@@ -27,7 +27,7 @@ use crate::host::UfsHost;
 use crate::reg::{
     McqQueueConfigLayout, McqRegisterLayout, McqRegisterRegion, UfsMcqOprInfo, UfsMcqOprSet, UfsReg,
 };
-use crate::resource::{HciMmio, HostResources, McqMmio};
+use crate::resource::{HciMmio, HostResources};
 use crate::uic::{UfsPaLayerAttr, UfsUic};
 use crate::variant::{NotifyPhase, UfsVariantOps};
 
@@ -567,6 +567,10 @@ impl UfsVariantOps for UfsQcomPlatform {
         Ok(())
     }
 
+    fn has_device_reset(&self) -> bool {
+        self.device_reset.is_present()
+    }
+
     fn hce_enable_notify(&self, reg: &UfsReg, phase: NotifyPhase) -> Result<()> {
         match phase {
             NotifyPhase::Pre => self.power_up(reg),
@@ -684,7 +688,7 @@ impl platform::Driver for UfsQcom {
             let hci = HciMmio::from_platform(pdev)?;
             let mcq = if variant.has_mcq_resource() {
                 let request = pdev.io_request_by_name(c"mcq").ok_or(ENODEV)?;
-                Some(McqMmio::from_platform(request.iomap()?.into_devres()?))
+                Some(request.iomap()?.into_devres()?)
             } else {
                 None
             };
@@ -702,11 +706,14 @@ impl platform::Driver for UfsQcom {
                 mcq,
                 KBox::new(platform, GFP_KERNEL)? as KBox<dyn UfsVariantOps>,
             )?;
-            // The UIC and transfer handlers are independent shared actions on
-            // the controller's global interrupt.
+            // The UIC, transfer, task-management, and error handlers are
+            // independent shared actions on the controller's global
+            // interrupt.
             let uic_irq = pdev.irq_by_index(0)?;
             let queue_irq = pdev.irq_by_index(0)?;
-            let host = UfsHost::new(resources, uic_irq, queue_irq);
+            let tm_irq = pdev.irq_by_index(0)?;
+            let error_irq = pdev.irq_by_index(0)?;
+            let host = UfsHost::new(resources, uic_irq, queue_irq, tm_irq, error_irq);
 
             Ok(try_pin_init!(UfsQcomData { pdev, host <- host }))
         })

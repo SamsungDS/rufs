@@ -3,6 +3,9 @@
 //! UFSHCI request and queue descriptor layouts.
 
 use crate::protocol::scsi::*;
+use crate::protocol::task_management::{
+    TaskManagementRequest, TaskManagementServiceResponse,
+};
 use crate::protocol::upiu::{Upiu, UpiuTmReq, UpiuTmRsp};
 use crate::protocol::UfsCmd;
 use kernel::bits::{genmask_u64, genmask_u8};
@@ -17,6 +20,7 @@ const ALIGNED_UPIU_SIZE: usize = 512;
 
 enum UtpCmdType {
     UfsStorage = 0x1,
+    Null = 0xf,
 }
 
 enum UtpDataDirection {
@@ -89,6 +93,7 @@ pub(crate) enum UtpOcs {
     InvalidCryptoConfig = 0x9,
     GeneralCryptoError = 0xa,
     InvalidCommandStatus = 0xf,
+    Unknown = 0xff,
 }
 
 impl From<u8> for UtpOcs {
@@ -105,7 +110,8 @@ impl From<u8> for UtpOcs {
             0x8 => Self::DeviceFatalError,
             0x9 => Self::InvalidCryptoConfig,
             0xa => Self::GeneralCryptoError,
-            _ => Self::InvalidCommandStatus,
+            0xf => Self::InvalidCommandStatus,
+            _ => Self::Unknown,
         }
     }
 }
@@ -125,6 +131,10 @@ struct ReqDescHeader {
 }
 
 impl ReqDescHeader {
+    fn ocs(&self) -> u8 {
+        self.ocs & MASK_OCS
+    }
+
     fn set_cmd_type(&mut self, cmd_type: UtpCmdType) {
         self.ctrl &= !genmask_u8(4..=7);
         self.ctrl |= ((cmd_type as u8) << 4) & genmask_u8(4..=7);
@@ -211,6 +221,14 @@ impl CqEntry {
         self.task_tag
     }
 
+    pub(crate) fn lun(&self) -> u8 {
+        self.lun
+    }
+
+    pub(crate) fn initiator_id(&self) -> u8 {
+        self.iid_ext_iid
+    }
+
     pub(crate) fn submission_queue_id(&self) -> u8 {
         (self.command_desc_base_addr() & CQE_SQ_ID) as u8
     }
@@ -221,6 +239,16 @@ impl CqEntry {
 }
 
 impl Utrd {
+    pub(crate) fn matches_command_descriptor(&self, other: &Self) -> bool {
+        let this = u64::from_le(self.command_desc_base_addr) & CQE_UCD_BASE_ADDR;
+        let other = u64::from_le(other.command_desc_base_addr) & CQE_UCD_BASE_ADDR;
+        this == other
+    }
+
+    pub(crate) fn nullify(&mut self) {
+        self.header.set_cmd_type(UtpCmdType::Null);
+    }
+
     pub(crate) fn set_command_descriptor(mut self, command_desc_base_addr: u64) -> Self {
         self.command_desc_base_addr = command_desc_base_addr.to_le();
         self.rsp_upiu_length = ((ALIGNED_UPIU_SIZE >> 2) as u16).to_le();
@@ -256,16 +284,43 @@ impl Utrd {
     }
 
     pub(crate) fn ocs(&self) -> u8 {
-        self.header.ocs & MASK_OCS
+        self.header.ocs()
     }
 }
 
 #[repr(C, packed)]
-#[derive(FromBytes, IntoBytes)]
+#[derive(Default, Clone, Copy, FromBytes, IntoBytes)]
 pub(crate) struct Utmrd {
     header: ReqDescHeader,
     upiu_req: UpiuTmReq,
     upiu_rsp: UpiuTmRsp,
+}
+
+impl Utmrd {
+    pub(crate) fn new(request: TaskManagementRequest, request_tag: u8) -> Self {
+        Self {
+            header: ReqDescHeader::device(),
+            upiu_req: UpiuTmReq::new(request, request_tag),
+            upiu_rsp: UpiuTmRsp::default(),
+        }
+    }
+
+    pub(crate) fn service_response(
+        &self,
+        request: TaskManagementRequest,
+        request_tag: u8,
+    ) -> Result<TaskManagementServiceResponse> {
+        match self.header.ocs().into() {
+            UtpOcs::Success => self.upiu_rsp.service_response(request, request_tag),
+            UtpOcs::InvalidCmdTableAttr
+            | UtpOcs::InvalidPrdtAttr
+            | UtpOcs::MismatchDataBufSize
+            | UtpOcs::MisMatchRespUpiuSize
+            | UtpOcs::InvalidCryptoConfig
+            | UtpOcs::GeneralCryptoError => Err(EINVAL),
+            _ => Err(EIO),
+        }
+    }
 }
 
 const _: () = assert!(size_of::<ReqDescHeader>() == 16);

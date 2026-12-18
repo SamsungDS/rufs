@@ -24,23 +24,6 @@ pub(crate) enum HciMmio {
     Platform(DevresIoMem<HCI_MMIO_SIZE>),
 }
 
-/// An optional, separately mapped MCQ register region.
-///
-/// Some platform controllers expose MCQ queue configuration and operation
-/// registers through a named resource rather than the standard HCI region.
-pub(crate) struct McqMmio(DevresIoMem);
-
-impl McqMmio {
-    #[cfg(CONFIG_RUFS_QCOM)]
-    pub(crate) fn from_platform(mmio: DevresIoMem) -> Self {
-        Self(mmio)
-    }
-
-    fn access<'a>(&'a self, dev: &'a device::Device<Bound>) -> Result<&'a IoMem<'a>> {
-        self.0.access(dev)
-    }
-}
-
 impl HciMmio {
     #[cfg(CONFIG_RUFS_PCI)]
     pub(crate) fn from_pci(pdev: &pci::Device<Bound>) -> Result<Self> {
@@ -94,7 +77,7 @@ impl<'a> IoBase<'a> for HciMmioAccess<'a> {
 pub(crate) struct HostResources {
     device: ARef<device::Device>,
     hci: Arc<HciMmio>,
-    mcq: Option<Arc<McqMmio>>,
+    mcq: Option<Arc<DevresIoMem>>,
     variant: KBox<dyn UfsVariantOps>,
 }
 
@@ -102,7 +85,7 @@ impl HostResources {
     pub(crate) fn new(
         device: ARef<device::Device>,
         hci: HciMmio,
-        mcq: Option<McqMmio>,
+        mcq: Option<DevresIoMem>,
         variant: KBox<dyn UfsVariantOps>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(

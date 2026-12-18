@@ -35,7 +35,14 @@ register! {
     INTERRUPT_ENABLE(u32) @ 0x24 {
         31:0 value;
     }
+    CONTROLLER_STATUS_EXT(u32) @ 0x2C {
+        7:4 utp_error_ext_iid;
+        3:0 utp_error_iid;
+    }
     CONTROLLER_STATUS(u32) @ 0x30 {
+        31:24 utp_error_lun;
+        23:16 utp_error_task_tag;
+        15:12 utp_error_code;
         10:8 power_mode_change_request_status;
         5:5 device_error_indicator => bool;
         4:4 host_error_indicator => bool;
@@ -154,8 +161,8 @@ register! {
     MCQ_SQHP(u32) @ McqOprBase + 0x00 { 31:0 value; }
     MCQ_SQTP(u32) @ McqOprBase + 0x04 { 31:0 value; }
     MCQ_SQRTC(u32) @ McqOprBase + 0x08 {
-        2:2 initiate_cleanup => bool;
-        1:0 operation;
+        1:1 initiate_cleanup => bool;
+        0:0 stop => bool;
     }
     MCQ_SQCTI(u32) @ McqOprBase + 0x0c {
         15:8 lun;
@@ -163,7 +170,7 @@ register! {
     }
     MCQ_SQRTS(u32) @ McqOprBase + 0x10 {
         7:4 cleanup_error_code;
-        1:1 cleanup_in_progress => bool;
+        1:1 cleanup_complete => bool;
         0:0 stopped => bool;
     }
     MCQ_CQHP(u32) @ McqOprBase + 0x00 { 31:0 value; }
@@ -182,9 +189,6 @@ const MCQ_ENTRY_SIZE_IN_DWORD: u32 = 8;
 const MCQ_DEFAULT_OPR_STRIDE: usize = 48;
 const MCQ_POLL_INTERVAL_US: i64 = 20;
 const MCQ_POLL_TIMEOUT_US: i64 = 500000;
-
-const MCQ_SQ_START: u32 = 0x0;
-const MCQ_SQ_STOP: u32 = 0x1;
 
 // IS - Interrupt Status
 const UTP_TRANSFER_REQ_COMPL: u32 = 0x00000001;
@@ -209,7 +213,7 @@ const UIC_INTR_HIBERNATE_MASK: u32 = UIC_HIBERNATE_EXIT | UIC_HIBERNATE_ENTER;
 const UIC_INTR_POWER_MASK: u32 = UIC_POWER_MODE | UIC_INTR_HIBERNATE_MASK;
 const UIC_INTR_MASK: u32 = UIC_INTR_POWER_MASK | UIC_COMMAND_COMPL;
 
-const UTP_REQ_COMPL_MASK: u32 = UTP_TRANSFER_REQ_COMPL;
+const UTP_REQ_COMPL_MASK: u32 = UTP_TRANSFER_REQ_COMPL | UTP_TASK_REQ_COMPL;
 const ERROR_MASK: u32 = UIC_ERROR
     | UIC_LINK_LOST
     | DEVICE_FATAL_ERROR
@@ -224,7 +228,7 @@ const UIC_NL_ERROR_CODE_MASK: u32 = 0x7;
 const UIC_TL_ERROR_CODE_MASK: u32 = 0x7f;
 const UIC_DME_ERROR_CODE_MASK: u32 = 0x1;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UicErrorStatus {
     pub(crate) phy: u32,
     pub(crate) data_link: u32,
@@ -233,7 +237,74 @@ pub(crate) struct UicErrorStatus {
     pub(crate) dme: u32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UtpErrorStatus {
+    pub(crate) error_code: u8,
+    pub(crate) lun: u8,
+    pub(crate) task_tag: u8,
+    pub(crate) iid: u8,
+    pub(crate) ext_iid: u8,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct UfsControllerEvents {
+    pub(crate) interrupt_status: u32,
+    pub(crate) uic_errors: Option<UicErrorStatus>,
+    pub(crate) utp_error: Option<UtpErrorStatus>,
+    pub(crate) repeated: bool,
+}
+
+impl UfsControllerEvents {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.interrupt_status |= other.interrupt_status;
+        self.repeated |= other.repeated;
+
+        if let Some(errors) = other.uic_errors {
+            match self.uic_errors.as_mut() {
+                Some(current) => self.repeated |= current.merge(errors),
+                None => self.uic_errors = Some(errors),
+            }
+        }
+        if let Some(error) = other.utp_error {
+            match self.utp_error {
+                Some(_) => self.repeated = true,
+                None => self.utp_error = Some(error),
+            }
+        }
+    }
+
+    pub(crate) fn requires_recovery(&self) -> bool {
+        is_transfer_recovery_interrupt(self.interrupt_status)
+            || self
+                .uic_errors
+                .is_some_and(|errors| errors.requires_recovery())
+    }
+
+    pub(crate) fn requires_device_reset(&self) -> bool {
+        self.interrupt_status & (DEVICE_FATAL_ERROR | SYSTEM_BUS_FATAL_ERROR) != 0
+    }
+}
+
 impl UicErrorStatus {
+    fn merge(&mut self, other: Self) -> bool {
+        fn preserve_first(current: &mut u32, incoming: u32) -> bool {
+            if incoming == 0 {
+                return false;
+            }
+            if *current == 0 {
+                *current = incoming;
+                return false;
+            }
+            true
+        }
+
+        preserve_first(&mut self.phy, other.phy)
+            | preserve_first(&mut self.data_link, other.data_link)
+            | preserve_first(&mut self.network, other.network)
+            | preserve_first(&mut self.transport, other.transport)
+            | preserve_first(&mut self.dme, other.dme)
+    }
+
     pub(crate) fn requires_recovery(&self) -> bool {
         self.data_link & (UIC_ERROR_FLAG | UIC_DL_PA_INIT_ERROR)
             == UIC_ERROR_FLAG | UIC_DL_PA_INIT_ERROR
@@ -470,6 +541,35 @@ impl UfsReg {
         }
     }
 
+    pub(crate) fn capture_controller_events(&self, interrupt_status: u32) -> UfsControllerEvents {
+        let access = self.resources.hci_access().unwrap();
+        let uic_errors = is_uic_error_interrupt(interrupt_status).then(|| UicErrorStatus {
+            phy: access.read(UIC_ERROR_CODE_PHY_ADAPTER_LAYER).value().get(),
+            data_link: access.read(UIC_ERROR_CODE_DATA_LINK_LAYER).value().get(),
+            network: access.read(UIC_ERROR_CODE_NETWORK_LAYER).value().get(),
+            transport: access.read(UIC_ERROR_CODE_TRANSPORT_LAYER).value().get(),
+            dme: access.read(UIC_ERROR_CODE_DME).value().get(),
+        });
+        let utp_error = is_utp_error_interrupt(interrupt_status).then(|| {
+            let hcs = access.read(CONTROLLER_STATUS);
+            let hcs_ext = access.read(CONTROLLER_STATUS_EXT);
+            UtpErrorStatus {
+                error_code: hcs.utp_error_code().get() as u8,
+                lun: hcs.utp_error_lun().get() as u8,
+                task_tag: hcs.utp_error_task_tag().get() as u8,
+                iid: hcs_ext.utp_error_iid().get() as u8,
+                ext_iid: hcs_ext.utp_error_ext_iid().get() as u8,
+            }
+        });
+
+        UfsControllerEvents {
+            interrupt_status,
+            uic_errors,
+            utp_error,
+            repeated: false,
+        }
+    }
+
     #[inline]
     pub(crate) fn write_uic_error_phy(&self, value: u32) {
         let access = self.resources.hci_access().unwrap();
@@ -508,9 +608,53 @@ impl UfsReg {
     }
 
     #[inline]
-    pub(crate) fn clear_utrl_slots(&self, mask: u32) {
+    pub(crate) fn clear_utrl_slot(&self, slot: u32) -> Result<()> {
+        let mask = 1u32.checked_shl(slot).ok_or(EINVAL)?;
+        self.clear_utrl_slots(mask)
+    }
+
+    #[inline]
+    pub(crate) fn clear_utrl_slots(&self, mask: u32) -> Result<()> {
+        if mask == 0 {
+            return Err(EINVAL);
+        }
         let access = self.resources.hci_access().unwrap();
-        access.write_reg(UTP_TRANSFER_REQ_LIST_CLEAR::zeroed().with_value(mask))
+        access.write_reg(UTP_TRANSFER_REQ_LIST_CLEAR::zeroed().with_value(!mask));
+        Ok(())
+    }
+
+    pub(crate) fn wait_for_utrl_slot_clear(
+        &self,
+        slot: u32,
+        interval_us: i64,
+        timeout_ms: i64,
+    ) -> Result<()> {
+        let mask = 1u32.checked_shl(slot).ok_or(EINVAL)?;
+        read_poll_timeout(
+            || Ok(self.read_utrl_doorbell()),
+            |doorbell: &u32| doorbell & mask == 0,
+            Delta::from_micros(interval_us),
+            Delta::from_millis(timeout_ms),
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn wait_for_utrl_slots_clear(
+        &self,
+        mask: u32,
+        interval_us: i64,
+        timeout_ms: i64,
+    ) -> Result<()> {
+        if mask == 0 {
+            return Err(EINVAL);
+        }
+        read_poll_timeout(
+            || Ok(self.read_utrl_doorbell()),
+            |doorbell: &u32| doorbell & mask == 0,
+            Delta::from_micros(interval_us),
+            Delta::from_millis(timeout_ms),
+        )
+        .map(|_| ())
     }
 
     // UTMRL(Task Management)
@@ -545,9 +689,27 @@ impl UfsReg {
     }
 
     #[inline]
-    pub(crate) fn clear_utmrl_slots(&self, mask: u32) {
+    pub(crate) fn clear_utmrl_slot(&self, slot: u32) -> Result<()> {
+        let mask = 1u32.checked_shl(slot).ok_or(EINVAL)?;
         let access = self.resources.hci_access().unwrap();
-        access.write_reg(UTP_TASK_REQ_LIST_CLEAR::zeroed().with_value(mask))
+        access.write_reg(UTP_TASK_REQ_LIST_CLEAR::zeroed().with_value(!mask));
+        Ok(())
+    }
+
+    pub(crate) fn wait_for_utmrl_slot_clear(
+        &self,
+        slot: u32,
+        interval_us: i64,
+        timeout_ms: i64,
+    ) -> Result<()> {
+        let mask = 1u32.checked_shl(slot).ok_or(EINVAL)?;
+        read_poll_timeout(
+            || Ok(self.read_utmrl_doorbell()),
+            |doorbell: &u32| doorbell & mask == 0,
+            Delta::from_micros(interval_us),
+            Delta::from_millis(timeout_ms),
+        )
+        .map(|_| ())
     }
 
     // UIC command
@@ -1020,9 +1182,9 @@ impl UfsReg {
         &self,
         oprs: &UfsMcqOprSet,
         queue: usize,
-        value: u32,
+        stop: bool,
     ) -> Result<()> {
-        let value = MCQ_SQRTC::zeroed().try_with_operation(value)?;
+        let value = MCQ_SQRTC::zeroed().with_stop(stop);
         self.write_mcq_opr(oprs, UfsMcqOprRegion::Sqd, queue, value)
     }
 
@@ -1048,12 +1210,12 @@ impl UfsReg {
     }
 
     pub(crate) fn stop_mcq_sq(&self, oprs: &UfsMcqOprSet, queue: usize) -> Result<()> {
-        self.write_mcq_sq_runtime_control(oprs, queue, MCQ_SQ_STOP)?;
+        self.write_mcq_sq_runtime_control(oprs, queue, true)?;
         self.wait_mcq_sq_stopped(oprs, queue, true)
     }
 
     pub(crate) fn start_mcq_sq(&self, oprs: &UfsMcqOprSet, queue: usize) -> Result<()> {
-        self.write_mcq_sq_runtime_control(oprs, queue, MCQ_SQ_START)?;
+        self.write_mcq_sq_runtime_control(oprs, queue, false)?;
         self.wait_mcq_sq_stopped(oprs, queue, false)
     }
 
@@ -1076,7 +1238,7 @@ impl UfsReg {
         self.write_mcq_opr(oprs, UfsMcqOprRegion::Sqd, queue, rtc)?;
         read_poll_timeout(
             || self.read_mcq_opr::<MCQ_SQRTS>(oprs, UfsMcqOprRegion::Sqd, queue),
-            |v: &MCQ_SQRTS| v.cleanup_in_progress(),
+            |v: &MCQ_SQRTS| v.cleanup_complete(),
             Delta::from_micros(MCQ_POLL_INTERVAL_US),
             Delta::from_micros(MCQ_POLL_TIMEOUT_US),
         )
@@ -1340,22 +1502,55 @@ impl UfsReg {
         }
     }
 
-    pub(crate) fn read_transfer_interrupts(&self) -> u32 {
-        self.read_is()
-            & self.read_ie()
-            & (UTP_TRANSFER_REQ_COMPL | MCQ_CQ_EVENT_STATUS | ERROR_MASK)
+    fn read_enabled_interrupts(&self, mask: u32) -> u32 {
+        self.read_is() & self.read_ie() & mask
     }
 
-    pub(crate) fn confirm_transfer_interrupts(&self, value: u32) {
-        self.write_is(value & (UTP_TRANSFER_REQ_COMPL | MCQ_CQ_EVENT_STATUS | ERROR_MASK));
+    pub(crate) fn read_sdb_queue_interrupts(&self) -> u32 {
+        self.read_enabled_interrupts(UTP_TRANSFER_REQ_COMPL)
     }
 
-    pub(crate) fn confirm_mcq_cq_events(&self, value: u32) {
+    pub(crate) fn confirm_sdb_queue_interrupts(&self, value: u32) {
+        self.write_is(value & UTP_TRANSFER_REQ_COMPL);
+    }
+
+    pub(crate) fn read_mcq_queue_interrupts(&self) -> u32 {
+        self.read_enabled_interrupts(MCQ_CQ_EVENT_STATUS | UTP_TRANSFER_REQ_COMPL)
+    }
+
+    pub(crate) fn confirm_mcq_queue_interrupts(&self, value: u32) {
         self.write_is(value & MCQ_CQ_EVENT_STATUS);
     }
 
-    pub(crate) fn confirm_deferred_transfer_interrupts(&self, value: u32) {
-        self.write_is(value & (UTP_TRANSFER_REQ_COMPL | ERROR_MASK));
+    pub(crate) fn confirm_mcq_deferred_queue_interrupts(&self, value: u32) {
+        self.write_is(value & UTP_TRANSFER_REQ_COMPL);
+    }
+
+    pub(crate) fn read_tm_interrupts(&self) -> u32 {
+        self.read_enabled_interrupts(UTP_TASK_REQ_COMPL)
+    }
+
+    pub(crate) fn confirm_tm_interrupts(&self, value: u32) {
+        self.write_is(value & UTP_TASK_REQ_COMPL);
+    }
+
+    pub(crate) fn read_error_interrupts(&self) -> u32 {
+        self.read_enabled_interrupts(ERROR_MASK)
+    }
+
+    pub(crate) fn confirm_error_interrupts(&self, value: u32) {
+        self.write_is(value & ERROR_MASK);
+    }
+
+    pub(crate) fn take_pending_controller_events(&self) -> Option<UfsControllerEvents> {
+        let interrupt_status = self.read_is() & ERROR_MASK;
+        if interrupt_status == 0 {
+            return None;
+        }
+
+        let events = self.capture_controller_events(interrupt_status);
+        self.confirm_error_interrupts(interrupt_status);
+        Some(events)
     }
 
     pub(crate) fn enable_transfer_interrupts(&self) {
@@ -1425,18 +1620,18 @@ pub(crate) fn is_uic_power_mode(interrupt_status: u32) -> bool {
 }
 
 #[inline]
-pub(crate) fn is_error_interrupt(interrupt_status: u32) -> bool {
-    (interrupt_status & ERROR_MASK) != 0
-}
-
-#[inline]
-pub(crate) fn has_deferred_transfer_interrupts(interrupt_status: u32) -> bool {
-    (interrupt_status & (UTP_TRANSFER_REQ_COMPL | ERROR_MASK)) != 0
+pub(crate) fn has_mcq_deferred_queue_interrupt(interrupt_status: u32) -> bool {
+    (interrupt_status & UTP_TRANSFER_REQ_COMPL) != 0
 }
 
 #[inline]
 pub(crate) fn is_uic_error_interrupt(interrupt_status: u32) -> bool {
     (interrupt_status & UIC_ERROR) != 0
+}
+
+#[inline]
+pub(crate) fn is_utp_error_interrupt(interrupt_status: u32) -> bool {
+    (interrupt_status & UTP_ERROR) != 0
 }
 
 #[inline]
