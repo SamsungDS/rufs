@@ -78,6 +78,7 @@ pub mod fmt;
 pub mod fs;
 #[cfg(CONFIG_RUST_FWCTL_ABSTRACTIONS)]
 pub mod fwctl;
+pub mod gpio;
 #[cfg(CONFIG_GPU_BUDDY = "y")]
 pub mod gpu;
 #[cfg(CONFIG_I2C = "y")]
@@ -86,6 +87,7 @@ pub mod id_pool;
 #[doc(hidden)]
 pub mod impl_flags;
 pub mod init;
+pub mod interconnect;
 pub mod interop;
 pub mod interrupt;
 pub mod io;
@@ -108,9 +110,11 @@ pub mod num;
 pub mod of;
 #[cfg(CONFIG_PM_OPP)]
 pub mod opp;
+pub mod owned;
 pub mod page;
 #[cfg(CONFIG_PCI)]
 pub mod pci;
+pub mod phy;
 pub mod pid_namespace;
 pub mod platform;
 pub mod prelude;
@@ -121,6 +125,7 @@ pub mod ptr;
 pub mod pwm;
 pub mod rbtree;
 pub mod regulator;
+pub mod reset;
 pub mod revocable;
 pub mod safety;
 pub mod scatterlist;

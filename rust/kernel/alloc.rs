@@ -6,6 +6,7 @@ pub mod allocator;
 pub mod kbox;
 pub mod kvec;
 pub mod layout;
+pub mod mempool;
 
 pub use self::kbox::Box;
 pub use self::kbox::KBox;
@@ -129,6 +130,11 @@ impl NumaNode {
             return Err(EINVAL);
         }
         Ok(Self(node))
+    }
+
+    /// Returns the raw NUMA node identifier as an `i32`.
+    pub fn id(&self) -> i32 {
+        self.0
     }
 }
 

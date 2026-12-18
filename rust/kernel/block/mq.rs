@@ -7,15 +7,20 @@
 //!
 //! - Implement [`Operations`] for a type `T`.
 //! - Create a [`TagSet<T>`].
-//! - Create a [`GenDisk<T>`], via the [`GenDiskBuilder`].
-//! - Add the disk to the system by calling [`GenDiskBuilder::build`] passing in
-//!   the `TagSet` reference.
+//! - Create and add a [`GenDisk<T>`] to the system by calling
+//!   [`GenDisk::new`] passing in the `TagSet` reference.
 //!
 //! The types available in this module that have direct C counterparts are:
 //!
 //! - The [`TagSet`] type that abstracts the C type `struct tag_set`.
 //! - The [`GenDisk`] type that abstracts the C type `struct gendisk`.
 //! - The [`Request`] type that abstracts the C type `struct request`.
+//!
+//! Many of the C types that this module abstracts allow a driver to carry
+//! private data, either embedded in the struct directly, or as a C `void*`. In
+//! these abstractions, this data is typed. The types of the data is defined by
+//! associated types in `Operations`, see [`Operations::RequestData`] for an
+//! example.
 //!
 //! The kernel will interface with the block device driver by calling the method
 //! implementations of the `Operations` trait.
@@ -50,54 +55,122 @@
 //!
 //! [`GenDisk`]: gen_disk::GenDisk
 //! [`GenDisk<T>`]: gen_disk::GenDisk
-//! [`GenDiskBuilder`]: gen_disk::GenDiskBuilder
-//! [`GenDiskBuilder::build`]: gen_disk::GenDiskBuilder::build
+//! [`GenDisk::new`]: gen_disk::GenDisk::new
 //!
 //! # Examples
 //!
 //! ```rust
 //! use kernel::{
-//!     alloc::flags,
-//!     block::mq::*,
+//!     alloc::{flags, NumaNode},
+//!     block::{error::BlkResult, mq::{self, *}},
 //!     new_mutex,
 //!     prelude::*,
 //!     sync::{aref::ARef, Arc, Mutex},
+//!     types::{ForeignOwnable, OwnableRefCounted, Owned},
 //! };
 //!
 //! struct MyBlkDevice;
 //!
+//! impl kernel::ModuleMetadata for MyBlkDevice {
+//!     const NAME: &'static kernel::str::CStr = kernel::c_str!("myblk");
+//!     // SAFETY: This example is not built as a module, so the module pointer is null.
+//!     const THIS_MODULE: kernel::ThisModule =
+//!         unsafe { kernel::ThisModule::from_ptr(core::ptr::null_mut()) };
+//! }
+//!
 //! #[vtable]
 //! impl Operations for MyBlkDevice {
-//!     type QueueData = ();
+//!     const MODULE: &'static kernel::ThisModule = kernel::module::this_module::<MyBlkDevice>();
 //!
-//!     fn queue_rq(_queue_data: (), rq: ARef<Request<Self>>, _is_last: bool) -> Result {
-//!         Request::end_ok(rq);
+//!     type RequestData = ();
+//!     type QueueData = ();
+//!     type HwData = ();
+//!     type TagSetData = ();
+//!     type GenDiskData = ();
+//!
+//!     fn new_request_data(
+//!     ) -> impl PinInit<()> {
 //!         Ok(())
 //!     }
 //!
-//!     fn commit_rqs(_queue_data: ()) {}
+//!     fn queue_rq(
+//!         _hw_data: (),
+//!         _queue_data: (),
+//!         rq: Owned<IdleRequest<Self>>,
+//!         _is_last: bool,
+//!     ) -> BlkResult {
+//!         rq.start().end_ok();
+//!         Ok(())
+//!     }
+//!
+//!     fn commit_rqs(_hw_data: (), _queue_data: ()) {}
 //!
 //!     fn complete(rq: ARef<Request<Self>>) {
-//!         Request::end_ok(rq)
+//!         OwnableRefCounted::try_from_shared(rq)
 //!             .map_err(|_e| kernel::error::code::EIO)
-//!             .expect("Fatal error - expected to be able to end request");
+//!             .expect("Fatal error - expected to be able to end request")
+//!             .end_ok();
+//!     }
+//!
+//!     fn init_hctx(
+//!         _tagset_data: (),
+//!         _hctx_idx: u32,
+//!     ) -> Result<Self::HwData> {
+//!         Ok(())
 //!     }
 //! }
 //!
-//! let tagset: Arc<TagSet<MyBlkDevice>> =
-//!     Arc::pin_init(TagSet::new(1, 256, 1), flags::GFP_KERNEL)?;
-//! let mut disk = gen_disk::GenDiskBuilder::new()
-//!     .capacity_sectors(4096)
-//!     .build(fmt!("myblk"), tagset, ())?;
+//! let tagset: Arc<TagSet<MyBlkDevice>> = Arc::pin_init(
+//!     TagSet::new(
+//!         1,
+//!         (),
+//!         256,
+//!         1,
+//!         NumaNode::NO_NODE,
+//!         mq::tag_set::Flags::default(),
+//!     ),
+//!     flags::GFP_KERNEL,
+//! )?;
+//! let limits = LimitsBuilder::<MyBlkDevice>::new().build()?;
+//! let disk = gen_disk::GenDisk::new(fmt!("myblk"), tagset, (), limits, (), 4096, 256)?;
 //!
 //! # Ok::<(), kernel::error::Error>(())
 //! ```
 
+/// DMA mapping iterator for block requests.
+pub mod dma_map_iter;
+/// Single-buffer DMA mappings detached from a block request borrow.
+pub mod dma_map_single;
+mod feature;
 pub mod gen_disk;
 mod operations;
 mod request;
-mod tag_set;
+mod request_queue;
+pub mod tag_set;
 
-pub use operations::Operations;
-pub use request::Request;
-pub use tag_set::TagSet;
+pub use feature::{
+    Feature,
+    Features, //
+};
+pub use operations::{
+    IoCompletionBatch,
+    Operations,
+    RequestTimeoutStatus, //
+};
+pub use request::{
+    Command,
+    Flag as RequestFlag,
+    Flags as RequestFlags,
+    IdleRequest,
+    Request, //
+};
+pub use request_queue::{
+    BoundRequestQueue, //
+    Limits,
+    LimitsBuilder,
+    RequestQueue,
+};
+pub use tag_set::{
+    QueueType,
+    TagSet, //
+};

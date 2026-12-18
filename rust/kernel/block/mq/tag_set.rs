@@ -4,17 +4,42 @@
 //!
 //! C header: [`include/linux/blk-mq.h`](srctree/include/linux/blk-mq.h)
 
-use core::pin::Pin;
-
+use super::Request;
 use crate::{
+    alloc::NumaNode,
     bindings,
-    block::mq::{operations::OperationsVTable, request::RequestDataWrapper, Operations},
-    error::{self, Result},
-    prelude::try_pin_init,
-    types::Opaque,
+    block::mq::{
+        operations::OperationsVTable,
+        request::RequestDataWrapper,
+        Operations, //
+    },
+    error::{
+        self,
+        Result, //
+    },
+    prelude::*,
+    sync::{aref::ARef, atomic::ordering},
+    types::{
+        ForeignOwnable,
+        Opaque, //
+    },
 };
-use core::{convert::TryInto, marker::PhantomData};
-use pin_init::{pin_data, pinned_drop, PinInit};
+use core::{
+    convert::TryInto,
+    marker::PhantomData,
+    pin::Pin, //
+};
+use pin_init::{
+    pin_data,
+    pinned_drop,
+    PinInit, //
+};
+
+mod flags;
+pub use flags::{
+    Flag,
+    Flags, //
+};
 
 /// A wrapper for the C `struct blk_mq_tag_set`.
 ///
@@ -32,25 +57,68 @@ pub struct TagSet<T: Operations> {
 }
 
 impl<T: Operations> TagSet<T> {
+    fn try_rq_from_tags(
+        tags: *mut bindings::blk_mq_tags,
+        tag: u32,
+    ) -> Result<Option<ARef<Request<T>>>> {
+        if tags.is_null() {
+            return Err(EINVAL);
+        }
+
+        // SAFETY: The caller obtained `tags` from this live tag set.
+        let rq_ptr = unsafe { bindings::blk_mq_tag_to_rq(tags, tag) };
+        if rq_ptr.is_null() {
+            return Ok(None);
+        }
+
+        // SAFETY: A non-null request returned by blk-mq has initialized driver
+        // private data.
+        let refcount_ptr = unsafe {
+            RequestDataWrapper::refcount_ptr(
+                Request::wrapper_ptr(rq_ptr.cast::<Request<T>>()).as_ptr(),
+            )
+        };
+        // SAFETY: The refcount remains valid while the request tag is active.
+        let atomic_ref = unsafe { &*refcount_ptr }.as_atomic();
+
+        loop {
+            let prev = atomic_ref.load(ordering::Acquire);
+            if prev < 1 {
+                return Err(EBUSY);
+            }
+            match atomic_ref.cmpxchg(prev, prev + 1, ordering::Relaxed) {
+                Ok(_) => break,
+                Err(_) => continue,
+            }
+        }
+
+        // SAFETY: The successful increment above transfers one request
+        // reference to the returned `ARef`.
+        Ok(Some(unsafe { Request::aref_from_raw(rq_ptr) }))
+    }
+
     /// Try to create a new tag set
     pub fn new(
         nr_hw_queues: u32,
+        tagset_data: T::TagSetData,
         num_tags: u32,
         num_maps: u32,
+        numa_node: NumaNode,
+        flags: Flags,
     ) -> impl PinInit<Self, error::Error> {
         let tag_set: bindings::blk_mq_tag_set = pin_init::zeroed();
-        let tag_set: Result<_> = core::mem::size_of::<RequestDataWrapper>()
+        let tag_set: Result<_> = size_of::<RequestDataWrapper<T>>()
             .try_into()
             .map(|cmd_size| {
                 bindings::blk_mq_tag_set {
                     ops: OperationsVTable::<T>::build(),
                     nr_hw_queues,
                     timeout: 0, // 0 means default which is 30Hz in C
-                    numa_node: bindings::NUMA_NO_NODE,
+                    numa_node: numa_node.id(),
                     queue_depth: num_tags,
                     cmd_size,
-                    flags: 0,
-                    driver_data: core::ptr::null_mut::<crate::ffi::c_void>(),
+                    flags: flags.into(),
+                    driver_data: tagset_data.into_foreign(),
                     nr_maps: num_maps,
                     ..tag_set
                 }
@@ -63,7 +131,14 @@ impl<T: Operations> TagSet<T> {
                 // SAFETY: we do not move out of `tag_set`.
                 let tag_set: &mut Opaque<_> = unsafe { Pin::get_unchecked_mut(tag_set) };
                 // SAFETY: `tag_set` is a reference to an initialized `blk_mq_tag_set`.
-                error::to_result( unsafe { bindings::blk_mq_alloc_tag_set(tag_set.get())})
+                let status = error::to_result(
+                    unsafe { bindings::blk_mq_alloc_tag_set(tag_set.get())}
+                );
+                if status.is_err() {
+                    // SAFETY: We created `driver_data` above with `into_foreign`
+                    unsafe { T::TagSetData::from_foreign((*tag_set.get()).driver_data) };
+                }
+                status
             }),
             _p: PhantomData,
         })
@@ -73,13 +148,251 @@ impl<T: Operations> TagSet<T> {
     pub(crate) fn raw_tag_set(&self) -> *mut bindings::blk_mq_tag_set {
         self.inner.get()
     }
+
+    /// Return the [`Flags`] that this tag set was configured with.
+    pub fn flags(&self) -> Flags {
+        let this = self.raw_tag_set();
+        // SAFETY: By type invariant, `this` points to a valid and initialized
+        // `blk_mq_tag_set`.
+        let flags_raw = unsafe { (*this).flags };
+
+        // The C block layer may add internal flags after tag-set allocation.
+        // Return the subset represented by the Rust API instead of rejecting
+        // otherwise valid tag sets that contain unknown bits.
+        Flags::try_from(flags_raw & Flags::all_bits()).expect("masked tag-set flags must be valid")
+    }
+
+    /// Create a `TagSet<T>` from a raw pointer.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be a pointer to a valid and initialized `TagSet<T>`. There
+    /// may be no other mutable references to the tag set. The pointee must be
+    /// live and valid at least for the duration of the returned lifetime `'a`.
+    pub(crate) unsafe fn from_ptr<'a>(ptr: *mut bindings::blk_mq_tag_set) -> &'a Self {
+        // SAFETY: By the safety requirements of this function, `ptr` is valid
+        // for use as a reference for the duration of `'a`.
+        unsafe { &*(ptr.cast::<Self>()) }
+    }
+
+    /// Create a `TagSet<T>` from a raw pointer.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be a pointer to a valid and initialized `TagSet<T>`. There
+    /// may be no other mutable references to the tag set. The pointee must be
+    /// live and valid at least for the duration of the returned lifetime `'a`.
+    pub(crate) unsafe fn from_ptr_mut<'a>(ptr: *mut bindings::blk_mq_tag_set) -> Pin<&'a mut Self> {
+        // SAFETY: By function safety requirements, `ptr` is valid for use as a mutable reference.
+        let mref = unsafe { &mut *(ptr.cast::<Self>()) };
+
+        // SAFETY: We never move out of `mref`.
+        unsafe { Pin::new_unchecked(mref) }
+    }
+
+    /// Helper function to invoke a closure each hardware queue type supported.
+    ///
+    /// This function invokes `cb` for each variant of [`QueueType`] that this [`TagSet`] supports.
+    /// This is helpful for setting up CPU to hardware queue maps in the [`Operations::map_queues`]
+    /// callback.
+    pub fn update_maps(self: Pin<&mut Self>, mut cb: impl FnMut(QueueMap)) -> Result {
+        // SAFETY: By type invariant, `self.inner` is valid.
+        let nr_maps = unsafe { (*self.inner.get()).nr_maps };
+        for i in 0..nr_maps {
+            cb(QueueMap {
+                // SAFETY: By type invariant, `self.inner` is valid.
+                map: unsafe { &raw mut (*self.inner.get()).map[i as usize] },
+                kind: i.try_into()?,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Return the number of hardware queues for this tag set.
+    pub fn hw_queue_count(&self) -> u32 {
+        // SAFETY: By type invariant, `self.inner` is valid.
+        unsafe { (*self.inner.get()).nr_hw_queues }
+    }
+
+    /// Stop dispatch from every request queue that uses this tag set and wait
+    /// for in-progress dispatch callbacks to finish.
+    pub fn quiesce(&self) {
+        // SAFETY: By type invariant, `self.inner` is a valid tag set. The block
+        // layer provides the synchronization required by this operation.
+        unsafe { bindings::blk_mq_quiesce_tagset(self.inner.get()) }
+    }
+
+    /// Resume dispatch on every request queue that uses this tag set.
+    pub fn unquiesce(&self) {
+        // SAFETY: By type invariant, `self.inner` is a valid tag set. The block
+        // layer provides the synchronization required by this operation.
+        unsafe { bindings::blk_mq_unquiesce_tagset(self.inner.get()) }
+    }
+
+    /// Return the number of started requests associated with this tag set.
+    pub fn busy_request_count(&self) -> usize {
+        /// # Safety
+        ///
+        /// `data` must point to a live `usize` for the duration of the call.
+        unsafe extern "C" fn count_request(
+            _rq: *mut bindings::request,
+            data: *mut crate::ffi::c_void,
+        ) -> bool {
+            // SAFETY: `data` points to the stack-local count passed to
+            // `blk_mq_tagset_busy_iter`, which invokes callbacks synchronously.
+            let count = unsafe { &mut *data.cast::<usize>() };
+            *count += 1;
+            true
+        }
+
+        let mut count = 0usize;
+        // SAFETY: `self.inner` is a live tag set. The callback does not retain
+        // the request or the pointer to `count` beyond this synchronous call.
+        unsafe {
+            bindings::blk_mq_tagset_busy_iter(
+                self.inner.get(),
+                Some(count_request),
+                core::ptr::from_mut(&mut count).cast(),
+            )
+        };
+        count
+    }
+
+    /// Wait until all scheduled request completion callbacks have finished.
+    ///
+    /// I/O queues must be shut down before calling this method.
+    pub fn wait_completed_requests(&self) {
+        // SAFETY: `self.inner` is a live tag set. The caller is responsible for
+        // stopping the queues as required by the C API.
+        unsafe { bindings::blk_mq_tagset_wait_completed_request(self.inner.get()) }
+    }
+
+    /// Borrow the [`T::TagSetData`](Operations::TagSetData) associated with
+    /// this tag set.
+    pub fn data(&self) -> <T::TagSetData as ForeignOwnable>::Borrowed<'_> {
+        // SAFETY: By type invariant, `self.inner` is valid.
+        let ptr = unsafe { (*self.inner.get()).driver_data };
+
+        // SAFETY: `ptr` was created by `into_foreign` during initialization and the target is not
+        // converted back with `from_foreign` while `&self` is live.
+        unsafe { T::TagSetData::borrow(ptr) }
+    }
+    /// Try to obtain a request from a tag shared by all hardware queues.
+    ///
+    /// This method is only valid for tag sets configured with
+    /// [`Flag::TagHctxShared`]. Unlike `TagSet::tag_to_rq`, it does not wait
+    /// for a request that is currently owned by the block layer or through an
+    /// exclusive Rust reference. It returns [`EBUSY`] instead.
+    pub fn try_shared_tag_to_rq(&self, tag: u32) -> Result<Option<ARef<Request<T>>>> {
+        if !self.flags().contains(Flag::TagHctxShared) {
+            return Err(EINVAL);
+        }
+
+        // SAFETY: `self.inner` is a live tag set, and the shared-tag flag
+        // requires blk-mq to allocate `shared_tags` during initialization.
+        let tags = unsafe { (*self.inner.get()).shared_tags };
+        Self::try_rq_from_tags(tags, tag)
+    }
+
+    /// TODO
+    pub fn queue_depth(&self) -> u32 {
+        // SAFETY: By type invariant, `self.inner` is valid.
+        unsafe { (*self.inner.get()).queue_depth }
+    }
 }
 
 #[pinned_drop]
 impl<T: Operations> PinnedDrop for TagSet<T> {
     fn drop(self: Pin<&mut Self>) {
         // SAFETY: By type invariant `inner` is valid and has been properly
-        // initialized during construction.
+        // initialised during construction.
+        let tagset_data = unsafe { (*self.inner.get()).driver_data };
+
+        // SAFETY: `inner` is valid and has been properly initialised during construction.
         unsafe { bindings::blk_mq_free_tag_set(self.inner.get()) };
+
+        // SAFETY: `tagset_data` was created by a call to
+        // `ForeignOwnable::into_foreign` in `TagSet::try_new()`
+        unsafe { T::TagSetData::from_foreign(tagset_data) };
+    }
+}
+
+// SAFETY: It is safe to share references to `TagSet` across thread boundaries as long as
+// `TagSetData` is `Sync`.
+unsafe impl<T> Sync for TagSet<T>
+where
+    T: Operations,
+    T::TagSetData: Sync,
+{
+}
+
+// SAFETY: It is safe to transfer ownership of `TagSet` across thread boundaries if the associated
+// private data is `Send` (it will be dropped with the `TagSet`).
+unsafe impl<T> Send for TagSet<T>
+where
+    T: Operations,
+    T::TagSetData: Send,
+{
+}
+
+/// A [`TagSet`] CPU to hardware queue mapping.
+///
+/// # Invariants
+///
+/// - `self.map` points to a valid `blk_mq_queue_map`
+pub struct QueueMap {
+    map: *mut bindings::blk_mq_queue_map,
+    kind: QueueType,
+}
+
+impl QueueMap {
+    /// Set the number of queues for this mapping kind.
+    pub fn set_queue_count(&mut self, nr_queues: u32) {
+        // SAFETY: By type invariant, `self.map` is valid.
+        unsafe { (*self.map).nr_queues = nr_queues }
+    }
+
+    /// First hardware queue to map this queue kind onto. Used by the PCIe NVMe driver to map each
+    /// hardware queue type ([`QueueType`]) onto a distinct set of hardware queues.
+    pub fn set_offset(&mut self, offset: u32) {
+        // SAFETY: By type invariant, `self.map` is valid.
+        unsafe { (*self.map).queue_offset = offset }
+    }
+
+    /// Effectuate the mapping described by [`Self`].
+    pub fn map_queues(&self) {
+        // SAFETY: By type invariant, `self.map` is valid.
+        unsafe { bindings::blk_mq_map_queues(self.map) }
+    }
+
+    /// Return the kind of this queue mapping.
+    pub fn kind(&self) -> QueueType {
+        self.kind
+    }
+}
+
+/// Type of hardware queue.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum QueueType {
+    /// All I/O not otherwise accounted for.
+    Default = bindings::hctx_type_HCTX_TYPE_DEFAULT,
+    /// Just for READ I/O.
+    Read = bindings::hctx_type_HCTX_TYPE_READ,
+    ///  Polled I/O of any kind.
+    Poll = bindings::hctx_type_HCTX_TYPE_POLL,
+}
+
+impl TryFrom<u32> for QueueType {
+    type Error = kernel::error::Error;
+
+    fn try_from(value: u32) -> core::result::Result<Self, Self::Error> {
+        match value {
+            bindings::hctx_type_HCTX_TYPE_DEFAULT => Ok(QueueType::Default),
+            bindings::hctx_type_HCTX_TYPE_READ => Ok(QueueType::Read),
+            bindings::hctx_type_HCTX_TYPE_POLL => Ok(QueueType::Poll),
+            _ => Err(kernel::error::code::EINVAL),
+        }
     }
 }

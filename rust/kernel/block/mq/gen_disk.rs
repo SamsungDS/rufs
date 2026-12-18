@@ -7,235 +7,254 @@
 
 use crate::{
     bindings,
-    block::mq::{Operations, TagSet},
-    error::{self, from_err_ptr, Result},
-    fmt::{self, Write},
+    block::mq::{
+        operations::OperationsVTable,
+        Operations,
+        RequestQueue,
+        TagSet, //
+    },
+    error::{
+        from_err_ptr,
+        Result, //
+    },
+    fmt::{
+        self,
+        Write, //
+    },
     prelude::*,
     static_lock_class,
     str::NullTerminatedFormatter,
-    sync::Arc,
-    types::{ForeignOwnable, ScopeGuard},
+    sync::{
+        aref::ARef,
+        Arc, //
+    },
+    types::{
+        ForeignOwnable,
+        Opaque,
+        RefCounted,
+        ScopeGuard, //
+    },
+};
+use core::{
+    marker::PhantomData,
+    ops::Deref,
+    ptr::NonNull, //
 };
 
-/// A builder for [`GenDisk`].
-///
-/// Use this struct to configure and add new [`GenDisk`] to the VFS.
-pub struct GenDiskBuilder {
-    rotational: bool,
-    logical_block_size: u32,
-    physical_block_size: u32,
-    capacity_sectors: u64,
-}
-
-impl Default for GenDiskBuilder {
-    fn default() -> Self {
-        Self {
-            rotational: false,
-            logical_block_size: bindings::PAGE_SIZE as u32,
-            physical_block_size: bindings::PAGE_SIZE as u32,
-            capacity_sectors: 0,
-        }
-    }
-}
-
-impl GenDiskBuilder {
-    /// Create a new instance.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Set the rotational media attribute for the device to be built.
-    pub fn rotational(mut self, rotational: bool) -> Self {
-        self.rotational = rotational;
-        self
-    }
-
-    /// Validate block size by verifying that it is between 512 and `PAGE_SIZE`,
-    /// and that it is a power of two.
-    pub fn validate_block_size(size: u32) -> Result {
-        if !(512..=bindings::PAGE_SIZE as u32).contains(&size) || !size.is_power_of_two() {
-            Err(error::code::EINVAL)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Set the logical block size of the device to be built.
-    ///
-    /// This method will check that block size is a power of two and between 512
-    /// and 4096. If not, an error is returned and the block size is not set.
-    ///
-    /// This is the smallest unit the storage device can address. It is
-    /// typically 4096 bytes.
-    pub fn logical_block_size(mut self, block_size: u32) -> Result<Self> {
-        Self::validate_block_size(block_size)?;
-        self.logical_block_size = block_size;
-        Ok(self)
-    }
-
-    /// Set the physical block size of the device to be built.
-    ///
-    /// This method will check that block size is a power of two and between 512
-    /// and 4096. If not, an error is returned and the block size is not set.
-    ///
-    /// This is the smallest unit a physical storage device can write
-    /// atomically. It is usually the same as the logical block size but may be
-    /// bigger. One example is SATA drives with 4096 byte physical block size
-    /// that expose a 512 byte logical block size to the operating system.
-    pub fn physical_block_size(mut self, block_size: u32) -> Result<Self> {
-        Self::validate_block_size(block_size)?;
-        self.physical_block_size = block_size;
-        Ok(self)
-    }
-
-    /// Set the capacity of the device to be built, in sectors (512 bytes).
-    pub fn capacity_sectors(mut self, capacity: u64) -> Self {
-        self.capacity_sectors = capacity;
-        self
-    }
-
-    /// Build a new `GenDisk` and add it to the VFS.
-    pub fn build<T: Operations>(
-        self,
-        name: fmt::Arguments<'_>,
-        tagset: Arc<TagSet<T>>,
-        queue_data: T::QueueData,
-    ) -> Result<GenDisk<T>> {
-        let data = queue_data.into_foreign();
-        let recover_data = ScopeGuard::new(|| {
-            // SAFETY: T::QueueData was created by the call to `into_foreign()` above
-            drop(unsafe { T::QueueData::from_foreign(data) });
-        });
-
-        let mut lim: bindings::queue_limits = pin_init::zeroed();
-
-        lim.logical_block_size = self.logical_block_size;
-        lim.physical_block_size = self.physical_block_size;
-        if self.rotational {
-            lim.features = bindings::BLK_FEAT_ROTATIONAL;
-        }
-
-        // SAFETY: `tagset.raw_tag_set()` points to a valid and initialized tag set
-        let gendisk = from_err_ptr(unsafe {
-            bindings::__blk_mq_alloc_disk(
-                tagset.raw_tag_set(),
-                &mut lim,
-                data,
-                static_lock_class!().as_ptr(),
-            )
-        })?;
-
-        const TABLE: bindings::block_device_operations = bindings::block_device_operations {
-            submit_bio: None,
-            open: None,
-            release: None,
-            ioctl: None,
-            compat_ioctl: None,
-            check_events: None,
-            unlock_native_capacity: None,
-            getgeo: None,
-            set_read_only: None,
-            swap_slot_free_notify: None,
-            report_zones: None,
-            devnode: None,
-            alternative_gpt_sector: None,
-            get_unique_id: None,
-            // TODO: Set to `THIS_MODULE`.
-            owner: core::ptr::null_mut(),
-            pr_ops: core::ptr::null_mut(),
-            free_disk: None,
-            poll_bio: None,
-        };
-
-        // SAFETY: `gendisk` is a valid pointer as we initialized it above
-        unsafe { (*gendisk).fops = &TABLE };
-
-        let cleanup_failure = ScopeGuard::new_with_data((gendisk, data), |(gendisk, data)| {
-            // SAFETY: `gendisk` came from `__blk_mq_alloc_disk()` above and
-            // has not been added to the VFS on this cleanup path.
-            unsafe { bindings::put_disk(gendisk) };
-            // SAFETY: `data` came from `into_foreign()` above and has not been
-            // converted back on this cleanup path.
-            drop(unsafe { T::QueueData::from_foreign(data) });
-        });
-
-        // The failure guard now owns both pieces of cleanup; the early guard
-        // must not run on this path anymore.
-        recover_data.dismiss();
-
-        let mut writer = NullTerminatedFormatter::new(
-            // SAFETY: `gendisk` points to a valid and initialized instance. We
-            // have exclusive access, since the disk is not added to the VFS
-            // yet.
-            unsafe { &mut (*gendisk).disk_name },
-        )
-        .ok_or(EINVAL)?;
-        writer.write_fmt(name)?;
-
-        // SAFETY: `gendisk` points to a valid and initialized instance of
-        // `struct gendisk`. `set_capacity` takes a lock to synchronize this
-        // operation, so we will not race.
-        unsafe { bindings::set_capacity(gendisk, self.capacity_sectors) };
-
-        crate::error::to_result(
-            // SAFETY: `gendisk` points to a valid and initialized instance of
-            // `struct gendisk`.
-            unsafe {
-                bindings::device_add_disk(core::ptr::null_mut(), gendisk, core::ptr::null_mut())
-            },
-        )?;
-
-        cleanup_failure.dismiss();
-
-        // INVARIANT: `gendisk` was initialized above.
-        // INVARIANT: `gendisk` was added to the VFS via `device_add_disk` above.
-        // INVARIANT: `gendisk.queue.queue_data` is set to `data` in the call to
-        // `__blk_mq_alloc_disk` above.
-        Ok(GenDisk {
-            _tagset: tagset,
-            gendisk,
-        })
-    }
-}
+#[cfg(CONFIG_BLK_DEV_ZONED)]
+use super::Feature;
+use super::{request_queue::Limits, BoundRequestQueue};
 
 /// A generic block device.
 ///
 /// # Invariants
 ///
 ///  - `gendisk` must always point to an initialized and valid `struct gendisk`.
-///  - `gendisk` was added to the VFS through a call to
-///    `bindings::device_add_disk`.
 ///  - `self.gendisk.queue.queuedata` is initialized by a call to `ForeignOwnable::into_foreign`.
+#[repr(transparent)]
 pub struct GenDisk<T: Operations> {
-    _tagset: Arc<TagSet<T>>,
-    gendisk: *mut bindings::gendisk,
+    gendisk: Opaque<bindings::gendisk>,
+    _p: PhantomData<T>,
+}
+
+impl<T: Operations> GenDisk<T> {
+    /// TODO
+    pub fn new_for_queue(
+        name: fmt::Arguments<'_>,
+        request_queue: BoundRequestQueue<T>,
+        capacity_sectors: u64,
+        data: T::GenDiskData,
+    ) -> Result<BoundGenDisk<T>> {
+        #[cfg(CONFIG_BLK_DEV_ZONED)]
+        let features = request_queue.limits().features();
+
+        // SAFETY: TODO
+        let gendisk = from_err_ptr(unsafe {
+            bindings::blk_mq_alloc_disk_for_queue(
+                request_queue.into_raw(),
+                static_lock_class!().as_ptr(),
+            )
+        })?;
+
+        // SAFETY: `gendisk` is a valid pointer as we initialized it above
+        unsafe { (*gendisk).fops = Self::build_vtable() };
+
+        let mut writer = NullTerminatedFormatter::new(
+            // SAFETY: `gendisk` is valid and initialized. We have exclusive
+            // access, since the disk is not added to the VFS yet.
+            unsafe { &mut (*gendisk).disk_name },
+        )
+        .ok_or(EINVAL)?;
+        writer.write_fmt(name)?;
+
+        // SAFETY: `disk.gendisk` is valid and initialized. `set_capacity` takes a
+        // lock to synchronize this operation, so we will not race.
+        unsafe { bindings::set_capacity(gendisk, capacity_sectors) };
+
+        let data = data.into_foreign();
+        // SAFETY: `gendisk` is valid and initialized. We have exclusive access, since the disk
+        // is not added to the VFS yet.
+        unsafe { (*gendisk).private_data = data };
+
+        // SAFETY: `data` was created by a call to `ForeignOwnable::into_foreign` above, and the
+        // guard is dismissed before ownership of `data` is transferred to the disk.
+        let guard = ScopeGuard::new(|| unsafe { ForeignOwnable::from_foreign(data) });
+
+        // SAFETY: `disk.gendisk` is valid and initialized.
+        crate::error::to_result(unsafe {
+            bindings::device_add_disk(core::ptr::null_mut(), gendisk, core::ptr::null_mut())
+        })?;
+
+        guard.dismiss();
+
+        #[cfg(CONFIG_BLK_DEV_ZONED)]
+        if features.contains(Feature::Zoned) {
+            // SAFETY: `disk.gendisk` is valid and was added to the VFS above.
+            unsafe { bindings::blk_revalidate_disk_zones(gendisk) };
+        }
+
+        // SAFETY: We one a refcount from the allocation of the disk.
+        let disk = unsafe { ARef::from_raw(NonNull::new_unchecked(gendisk).cast()) };
+
+        Ok(BoundGenDisk(disk, PhantomData))
+    }
+
+    /// Build a new `GenDisk` and add it to the VFS.
+    #[expect(clippy::new_ret_no_self)]
+    pub fn new(
+        name: fmt::Arguments<'_>,
+        tagset: Arc<TagSet<T>>,
+        queue_data: T::QueueData,
+        queue_limits: Limits,
+        gendisk_data: T::GenDiskData,
+        capacity_sectors: u64,
+        queue_depth: u32,
+    ) -> Result<BoundGenDisk<T>> {
+        let queue = RequestQueue::new(tagset, queue_limits, queue_data, queue_depth)?;
+
+        Self::new_for_queue(name, queue, capacity_sectors, gendisk_data)
+    }
+
+    const VTABLE: bindings::block_device_operations = bindings::block_device_operations {
+        submit_bio: None,
+        open: None,
+        release: None,
+        ioctl: None,
+        compat_ioctl: None,
+        check_events: None,
+        unlock_native_capacity: None,
+        getgeo: None,
+        set_read_only: None,
+        swap_slot_free_notify: None,
+        report_zones: if T::HAS_REPORT_ZONES {
+            Some(OperationsVTable::<T>::report_zones_callback)
+        } else {
+            None
+        },
+        devnode: None,
+        alternative_gpt_sector: None,
+        get_unique_id: None,
+        owner: T::MODULE.as_ptr(),
+        pr_ops: core::ptr::null_mut(),
+        free_disk: Some(Self::release),
+        poll_bio: None,
+    };
+
+    pub(crate) const fn build_vtable() -> &'static bindings::block_device_operations {
+        &Self::VTABLE
+    }
+
+    /// Get the [`RequestQueue`] associated with this [`GenDisk`].
+    pub fn queue(&self) -> &RequestQueue<T> {
+        // SAFETY: By type invariant, self is a valid gendisk.
+        unsafe { RequestQueue::from_raw((*self.gendisk.get()).queue) }
+    }
+
+    /// Get the private data associated with this [`GenDisk`].
+    pub fn disk_data(&self) -> <T::GenDiskData as ForeignOwnable>::Borrowed<'_> {
+        // SAFETY: By type invariant, self is a valid gendisk.
+        unsafe { T::GenDiskData::borrow((*self.gendisk.get()).private_data) }
+    }
+
+    extern "C" fn release(this: *mut bindings::gendisk) {
+        // SAFETY: We own a bound disk that we dissolved to a pointer during
+        // construction.
+        drop(unsafe { BoundRequestQueue::<T>::from_raw((*this).queue) });
+
+        // SAFETY: By C API contract, `this` is a valid gendisk for the duration of this
+        // callback.
+        let disk_data = unsafe { (*this).private_data };
+        // SAFETY: `this.private` was created by `GenDiskBuilder::build` with a
+        // call to `ForeignOwnable::into_foreign`.
+        // `ForeignOwnable::from_foreign` is only called here.
+        drop(unsafe { T::GenDiskData::from_foreign(disk_data) });
+    }
+
+    /// Reconstruct a reference to a [`GenDisk`] from a raw gendisk pointer.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a valid `struct gendisk` created by [`GenDisk::new_for_queue`], and
+    /// the gendisk must remain valid for the duration of lifetime `'a`.
+    pub(crate) unsafe fn form_raw<'a>(ptr: *const bindings::gendisk) -> &'a Self {
+        // SAFETY: Self is transparent.
+        unsafe { &*ptr.cast() }
+    }
+}
+
+// SAFETY: The C gendisk embeds a reference count in `part0->bd_device` that keeps the gendisk
+// alive, and `put_disk` frees the gendisk when the last reference is dropped.
+unsafe impl<T: Operations> RefCounted for GenDisk<T> {
+    fn inc_ref(&self) {
+        // SAFETY: By type invariant, `self.gendisk` is a valid gendisk, so `part0` points to a
+        // valid block device whose embedded device can be referenced.
+        unsafe { bindings::get_device(&raw mut (*(*self.gendisk.get()).part0).bd_device) };
+    }
+
+    unsafe fn dec_ref(obj: NonNull<Self>) {
+        // SAFETY: By the safety requirements of this function, `obj` is a valid `GenDisk` with a
+        // refcount that we own, so we can drop a reference with `put_disk`.
+        unsafe { bindings::put_disk((*obj.as_ptr()).gendisk.get()) };
+    }
 }
 
 // SAFETY: `GenDisk` is an owned pointer to a `struct gendisk` and an `Arc` to a
-// `TagSet` It is safe to send this to other threads as long as T is Send.
-unsafe impl<T: Operations + Send> Send for GenDisk<T> {}
+// `TagSet`. It is safe to send this to other threads as long as these two are `Send`.
+unsafe impl<T> Send for GenDisk<T>
+where
+    T: Operations,
+    T::QueueData: Send,
+    Arc<TagSet<T>>: Send,
+{
+}
 
-impl<T: Operations> Drop for GenDisk<T> {
+// SAFETY: `GenDisk` is an owned pointer to a `struct gendisk` and an `Arc` to a `TagSet`. It is
+// safe to reference these from multiple threads if the `Arc` and the `gendisk` private data is
+// `Sync`.
+unsafe impl<T> Sync for GenDisk<T>
+where
+    T: Operations,
+    T::QueueData: Sync,
+    Arc<TagSet<T>>: Sync,
+{
+}
+
+/// TODO
+pub struct BoundGenDisk<T: Operations>(ARef<GenDisk<T>>, PhantomData<T>);
+
+impl<T: Operations> Drop for BoundGenDisk<T> {
     fn drop(&mut self) {
-        // SAFETY: By type invariant of `Self`, `self.gendisk` points to a valid
-        // and initialized instance of `struct gendisk`, and, `queuedata` was
-        // initialized with the result of a call to
-        // `ForeignOwnable::into_foreign`.
-        let queue_data = unsafe { (*(*self.gendisk).queue).queuedata };
+        let disk = self.0.deref().gendisk.get();
 
-        // SAFETY: By type invariant, `self.gendisk` points to a valid and
-        // initialized instance of `struct gendisk`, and it was previously added
-        // to the VFS.
-        unsafe { bindings::del_gendisk(self.gendisk) };
+        // SAFETY: We own the disk binding;
+        unsafe { bindings::del_gendisk(disk) };
+    }
+}
 
-        // SAFETY: By type invariant, `self.gendisk` was added to the VFS, so
-        // `put_disk()` must follow `del_gendisk()` to drop the final gendisk
-        // reference and trigger the remaining release path.
-        unsafe { bindings::put_disk(self.gendisk) };
+impl<T: Operations> Deref for BoundGenDisk<T> {
+    type Target = ARef<GenDisk<T>>;
 
-        // SAFETY: `queue.queuedata` was created by `GenDiskBuilder::build` with
-        // a call to `ForeignOwnable::into_foreign` to create `queuedata`.
-        // `ForeignOwnable::from_foreign` is only called here.
-        drop(unsafe { T::QueueData::from_foreign(queue_data) });
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
